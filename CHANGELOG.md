@@ -2,6 +2,13 @@
 
 The newest version is at the top.
 
+## 1.4.27
+
+- Tapping a day on the Month widget opens that day. On some Xiaomi phones every tap in a week opened its Friday.
+- The Month widget's ‹ and › buttons work again on Xiaomi phones, and the new month shows within a couple of seconds.
+- The Month widget no longer slows down the home screen and app drawer on Xiaomi phones. The grid is now drawn as one picture, which the launcher handles far faster than the hundreds of small pieces it was before.
+- The Month widget only redraws when something it shows has changed, instead of on every calendar sync.
+
 ## 1.4.26
 
 - Events on the Month page no longer have an outline. Each one is filled with a stronger shade of its colour instead. Week keeps its outlines.

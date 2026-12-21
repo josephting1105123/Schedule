@@ -62,6 +62,20 @@ internal object MonthWidgetCache {
     }
 
     /**
+     * [month]'s events if an entry younger than [TTL_MS] is held here, else null. Never queries, so a
+     * session can seed its first frame from what a refresh just loaded without waiting for the provider.
+     */
+    fun peek(
+        month: YearMonth,
+        zone: ZoneId,
+        firstDayOfWeek: DayOfWeek,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Map<LocalDate, List<EventInstance>>? =
+        entries[Key(month, zone, firstDayOfWeek)]
+            ?.takeIf { nowMillis - it.loadedAtMillis < TTL_MS }
+            ?.eventsByDate
+
+    /**
      * [month]'s events grouped by every day of its 42-day grid, from here when fresh, else from the
      * provider. Throws what the provider throws — the caller decides what an unreadable calendar
      * looks like.

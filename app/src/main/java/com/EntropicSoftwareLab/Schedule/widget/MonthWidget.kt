@@ -3,10 +3,10 @@ package com.EntropicSoftwareLab.Schedule.widget
 import android.content.Context
 import android.os.SystemClock
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -18,14 +18,17 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.glance.GlanceId
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
 import androidx.glance.GlanceModifier
 import androidx.glance.GlanceTheme
 import androidx.glance.Image
 import androidx.glance.ImageProvider
-import androidx.glance.LocalContext
 import androidx.glance.LocalSize
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
+import androidx.glance.appwidget.GlanceAppWidgetManager
 import androidx.glance.appwidget.GlanceAppWidgetReceiver
 import androidx.glance.appwidget.SizeMode
 import androidx.glance.appwidget.action.actionStartActivity
@@ -35,12 +38,12 @@ import androidx.glance.appwidget.provideContent
 import androidx.glance.appwidget.state.getAppWidgetState
 import androidx.glance.appwidget.state.updateAppWidgetState
 import androidx.glance.background
-import androidx.glance.color.ColorProvider
 import androidx.glance.layout.Alignment
 import androidx.glance.layout.Box
 import androidx.glance.layout.Column
+import androidx.glance.layout.ContentScale
 import androidx.glance.layout.Row
-import androidx.glance.layout.RowScope
+import androidx.glance.layout.Spacer
 import androidx.glance.layout.fillMaxHeight
 import androidx.glance.layout.fillMaxSize
 import androidx.glance.layout.fillMaxWidth
@@ -53,15 +56,10 @@ import androidx.glance.semantics.semantics
 import androidx.glance.state.PreferencesGlanceStateDefinition
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
-import androidx.glance.text.TextAlign
 import androidx.glance.text.TextStyle
 import com.EntropicSoftwareLab.Schedule.R
 import com.EntropicSoftwareLab.Schedule.data.appearance.EventColorRepository
-import com.EntropicSoftwareLab.Schedule.data.appearance.EventColorResolver
 import com.EntropicSoftwareLab.Schedule.data.calendar.EventInstance
-import com.EntropicSoftwareLab.Schedule.data.calendar.MonthChip
-import com.EntropicSoftwareLab.Schedule.data.calendar.DayDots
-import com.EntropicSoftwareLab.Schedule.data.calendar.MonthChips
 import com.EntropicSoftwareLab.Schedule.data.calendar.MonthGrid
 import com.EntropicSoftwareLab.Schedule.data.calendar.MonthWidgetState
 import com.EntropicSoftwareLab.Schedule.data.calendar.WeekPaging
@@ -75,8 +73,11 @@ import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
-import java.time.format.TextStyle as JavaTextStyle
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private val MONTH_ONLY: DateTimeFormatter = DateTimeFormatter.ofPattern("MMMM")
 private val MONTH_AND_YEAR: DateTimeFormatter = DateTimeFormatter.ofPattern("MMMM yyyy")
@@ -89,42 +90,39 @@ private val MONTH_AND_YEAR: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM
  * It was the Month page's calendar at widget scale; it is now drawn to match a reference the user
  * supplied: a dark plum card ([MonthWidgetColors]), the month's name alone as the title, chevrons,
  * a lavender pill for `+`, sans-serif type, a grid ruled both ways, and `•••` in a day's last row
- * when that day has more than fits ([MonthChips.layoutWithMoreRow]). Neighbouring months' days
+ * when that day has more than fits (`MonthChips.layoutWithDots`). Neighbouring months' days
  * recede by their numbers only; their bands keep full colour, as the reference's do.
  *
- * ## The constraint that shapes all of this
+ * ## The grid is one picture
  *
- * **A Glance `Row`/`Column` silently truncates to 10 children** — `LayoutSelection.kt` does
- * `numChildren.coerceAtMost(10)` and only logs a warning, so an eleventh child vanishes with no
- * crash and nothing on screen to say why. The outer column here is header + weekday row + six weeks
- * = **8**. That is the budget. A week is a two-layer `Box`: behind, a row of seven day columns
- * carrying the vertical rules and the tap target; in front, a column of rule + day numbers + up to
- * two chip rows = **4**. The vertical rules are column *backgrounds*
- * (`widget_month_column_rule.xml`) for the same reason — seven days plus six separator views would
- * be thirteen children.
+ * The weekday row, the rules, the day numbers, the bands, the dots and the `•••` are drawn into one
+ * bitmap by [renderMonthGrid] and shown by a single `Image`; the header, its buttons and the 42 tap
+ * targets stay real views. Why: HyperOS's launcher re-renders every RemoteViews push at about 3 ms a
+ * view, and the per-cell tree was ~1,200 views, so the whole phone lagged (measured 2026-12-20). The
+ * picture plus its tap boxes is ~160. Since the grid is a bitmap, the text in it can't be read by
+ * TalkBack, so each tap box carries the day's date and first event titles as its description
+ * ([MonthGridLayout.dayDescription]).
  *
- * ## Why the grid is laid out in measured dp
+ * The tap boxes are seven equal-weight boxes a week, never a dp width: on HyperOS fixed-width
+ * clickable columns all opened the week's Friday ("whatever day i press ... it will always show the
+ * weeks friday", 2026-12-20). HyperOS also reports the width ~9 dp too wide, so the picture is
+ * squashed about 2.6 % horizontally by `FillBounds`, which keeps the drawn columns on the equal-weight
+ * boxes. The tree's shape never depends on data: an unloaded month is the same tree with a bare
+ * picture.
  *
- * `defaultWeight()` in Glance is `Dimension.Expand` — equal division, no fractional weights — and
- * there is no absolute positioning. Laid out with it, an event spanning Monday to Friday could only
- * be five adjacent equal boxes sharing a colour, with its title clipped to the first cell ("Orient…"
- * where the reference prints "Orientation (Week of Welcome) - WOW"). So the grid takes the widget's
- * real width under `SizeMode.Exact`, splits it with [MonthGrid.columnEdges], and draws each run as
- * **one** box as wide as the columns it covers — wide enough for its own title. Every row (weekday
- * initials, the ruled day columns, day numbers, bands) takes its widths from the same edges, so they
- * line up however dp-to-px rounding falls, and the last column of every row keeps `defaultWeight()`
- * as the safety net that absorbs whatever `LocalSize` under-reports: a bad size costs a slightly wide
- * last day rather than a blank strip down the card. Ported from the unmerged
- * `claude/calendar-ui-redesign-5faa39` branch (2026-09-27), which is where `columnEdges` came from.
+ * Widget bitmaps may total 1.5 x the screen's pixels x 4 bytes, so a grid over a quarter of that is
+ * drawn at a reduced scale ([MonthGridLayout.bitmapScale]). A bitmap doesn't mirror in RTL as a
+ * RemoteViews row does, so the renderer mirrors the columns itself.
  *
- * A run is rounded whenever both its ends are real, whatever its span — it is one view, so there is
- * no internal seam to notch. A run cut by the week boundary stays square so Sunday-to-Monday reads as
- * one event carrying on. (`cornerRadius` is API 31+ only and `minSdk` here is 29, which is why the
- * card, the pill and the disc behind today are shape drawables.)
+ * ## Why the grid is laid out in measured pixels
  *
- * The inset that separates two adjacent single-day chips is padding on an **outer** box holding an
- * inner one that carries the fill. Glance paints a view's background across its own padding, so
- * insetting the filled box would move its text and leave the band exactly as wide as it was.
+ * `SizeMode.Exact` gives the real size; [MonthGrid.columnEdges] splits the width into seven columns
+ * that sum exactly, so a band spanning five days is one rectangle as wide as its columns, wide enough
+ * for its own title ("Orientation (Week of Welcome) - WOW" where equal boxes clipped it to
+ * "Orient…"). Ported from the unmerged `claude/calendar-ui-redesign-5faa39` branch (2026-09-27).
+ * A band is rounded (4 dp) when both its ends are real; one cut by the week boundary stays square so
+ * Sunday-to-Monday reads as one event carrying on. Today's disc, the `+` pill and the card are still
+ * shape drawables (`cornerRadius` is API 31+ only and `minSdk` is 29).
  *
  * ## Paging is instant because the month lives in the session and its neighbours are preloaded
  *
@@ -132,9 +130,11 @@ private val MONTH_AND_YEAR: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM
  * no restart of [provideGlance] — and the session keeps the months either side loaded, re-warming
  * them in the background after every change, so a tap in either direction redraws from memory.
  * [MonthWidgetCache] sits underneath, so a session that has to start over still finds them. Every
- * tap draws the new month's bare grid first and its events about [SKELETON_HOLD_MS] later, even
- * when they were preloaded: `revealed` gates them, so the header and grid always reach the launcher
- * in a frame of their own. A reload of the month already on screen doesn't blink.
+ * tap on most launchers draws the new month's bare grid first and its events about
+ * [SKELETON_HOLD_MS] later, even when they were preloaded (1.4.22, the user's ask): `shownEvents`
+ * is only assigned after the hold, so the header and grid reach the launcher in a frame of their
+ * own. On Xiaomi's launcher ([isSlowWidgetHost]), where each push costs seconds, a cached month is
+ * drawn in one push instead. A reload of the month already on screen doesn't blink.
  */
 class MonthWidget : GlanceAppWidget() {
 
@@ -146,6 +146,24 @@ class MonthWidget : GlanceAppWidget() {
      * the class doc. [Geometry.forHeight] still picks one of its four designs from the real height.
      */
     override val sizeMode = SizeMode.Exact
+
+    /** A frame that failed to draw may not match the record, so the next refresh must push. */
+    override fun onCompositionError(
+        context: Context,
+        glanceId: GlanceId,
+        appWidgetId: Int,
+        throwable: Throwable,
+    ) {
+        MonthWidgetDrawn.forget(context, appWidgetId)
+        super.onCompositionError(context, glanceId, appWidgetId, throwable)
+    }
+
+    override suspend fun onDelete(context: Context, glanceId: GlanceId) {
+        runCatching { GlanceAppWidgetManager(context).getAppWidgetId(glanceId) }
+            .getOrNull()
+            ?.let { MonthWidgetDrawn.forget(context, it) }
+        super.onDelete(context, glanceId)
+    }
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val zone = ZoneId.systemDefault()
@@ -165,23 +183,51 @@ class MonthWidget : GlanceAppWidget() {
             emptyMap()
         }
 
+        val appWidgetId = runCatching { GlanceAppWidgetManager(context).getAppWidgetId(id) }.getOrNull()
+        val slowHost = isSlowWidgetHost(context)
+        // A session started right after a refresh finds the month that refresh just loaded, and draws
+        // complete in its first frame.
+        // Read before the peek: a clear() between the two then shows up as a generation mismatch.
+        val seedGeneration = MonthWidgetCache.generation.value
+        val initialEvents = MonthWidgetCache.peek(initialMonth, zone, firstDayOfWeek)
+
         provideContent {
             // The month on show lives *here*, in the running session, not only in the widget's
             // stored state. `‹`/`›` used to be broadcast actions that wrote the offset and asked
             // Glance to update — a round trip through a receiver and a restart of this whole
             // function before anything moved. Now they are lambda actions that change this state
-            // directly: the session recomposes with a month whose events are already in [loaded],
+            // directly: the session recomposes with a month whose events are already in [cache],
             // and the offset is persisted in the background for the next time the session starts.
             var shown by remember { mutableStateOf(initialMonth) }
-            // Starts empty on purpose: the grid draws at once and the month's events arrive afterwards,
-            // in one assignment per month (see the LaunchedEffect below), never piecemeal.
-            val loaded = remember { mutableStateMapOf<YearMonth, Map<LocalDate, List<EventInstance>>>() }
-            // The month whose events may be drawn. A tap changes only `shown`, so the next frame is the new
-            // month's bare grid; the effect below sets this once that month is loaded and the bare frame has
-            // had SKELETON_HOLD_MS to reach the launcher. Without it a preloaded neighbour arrived complete,
+            // Every month loaded this session. A plain concurrent map, NOT snapshot state, and never read
+            // in composition: neighbour loads and trims write it without recomposing. Each recomposition is
+            // a full RemoteViews push, and HyperOS's launcher took ~1.2 s per push (2026-12-20), so a tap
+            // used to make ~6 pushes and showed the new month 7-8 s late. Now, on Xiaomi's launcher, a
+            // cached month is drawn in one push; elsewhere a tap makes two (bare grid, then events).
+            val cache = remember {
+                ConcurrentHashMap<YearMonth, Map<LocalDate, List<EventInstance>>>().also { map ->
+                    initialEvents?.let { map[initialMonth] = it }
+                }
+            }
+            // The one events state composition reads: the month whose events may be drawn, with them. A tap
+            // changes only `shown`, so the next frame is the new month's bare grid (the pair is for another
+            // month), except on Xiaomi's launcher with the month cached, where `step` sets this first and
+            // the tap is one frame; the effect below assigns this once the month is loaded and the bare frame has had
+            // SKELETON_HOLD_MS to reach the launcher. Without it a preloaded neighbour arrived complete,
             // header and events in one frame, and the tap looked like a freeze (reported 2026-11-25).
-            var revealed by remember { mutableStateOf<YearMonth?>(null) }
+            // Structural equality: assigning an equal map doesn't recompose.
+            var shownEvents by remember {
+                mutableStateOf<Pair<YearMonth, Map<LocalDate, List<EventInstance>>>?>(
+                    initialEvents?.let { initialMonth to it },
+                )
+            }
             val scope = rememberCoroutineScope()
+            // The generation of the data last put on screen, or -1 for none. A refresh skips a live
+            // session and relies on the generation bump, so a session that closes before it has caught
+            // up asks for a catch-up (see the DisposableEffect).
+            val loadedGeneration = remember {
+                AtomicInteger(if (initialEvents != null) seedGeneration else -1)
+            }
             // A calendar write or periodic refresh clears the cache and bumps this; a live session
             // would otherwise keep drawing the months it loaded before the change.
             val generation by MonthWidgetCache.generation.collectAsState()
@@ -191,29 +237,77 @@ class MonthWidget : GlanceAppWidget() {
             // already here. Months more than two away are dropped to keep the session small.
             LaunchedEffect(shown, generation) {
                 val month = shown
+                // The generation the data is loaded under, not the one current when the load finishes.
+                val loadingGeneration = MonthWidgetCache.generation.value
                 val started = SystemClock.uptimeMillis()
                 // `shown` is loaded first so the month on screen fills before the warm-up of its neighbours.
-                loadMonth(context, month, zone, firstDayOfWeek)?.let { loaded[month] = it }
-                if (revealed != month) {
+                // A failed load keeps whatever this session last had for the month.
+                val data = loadMonth(context, month, zone, firstDayOfWeek)?.also { cache[month] = it }
+                    ?: cache[month]
+                    ?: emptyMap()
+                if (!slowHost && shownEvents?.first != month) {
                     // A new month: hold the bare grid on screen for its own frame, even when the events were
                     // already in memory. A reload of the month already showing (generation bump) skips this,
-                    // so a calendar write never blinks the events off.
+                    // so a calendar write never blinks the events off. Not on a slow launcher, where each
+                    // frame costs seconds and the bare grid is only extra work.
                     val left = SKELETON_HOLD_MS - (SystemClock.uptimeMillis() - started)
                     if (left > 0) delay(left)
-                    revealed = month
                 }
+                shownEvents = month to data
+                loadedGeneration.set(loadingGeneration)
                 for (neighbour in listOf(month.plusMonths(1), month.minusMonths(1))) {
-                    loadMonth(context, neighbour, zone, firstDayOfWeek)?.let { loaded[neighbour] = it }
+                    loadMonth(context, neighbour, zone, firstDayOfWeek)?.let { cache[neighbour] = it }
                 }
-                loaded.keys
+                cache.keys
                     .filter { abs(ChronoUnit.MONTHS.between(month, it)) > 2 }
-                    .forEach { loaded.remove(it) }
+                    .forEach { cache.remove(it) }
+            }
+
+            DisposableEffect(appWidgetId) {
+                appWidgetId?.let { MonthWidgetDrawn.enterSession(it) }
+                onDispose {
+                    if (appWidgetId != null) {
+                        MonthWidgetDrawn.leaveSession(appWidgetId)
+                        if (!MonthWidgetDrawn.isLive(appWidgetId) &&
+                            loadedGeneration.get() != MonthWidgetCache.generation.value
+                        ) {
+                            // The refresh skipped this session, and it closed before reloading. The delay
+                            // lets it finish closing: an update sent to a closing session is dropped.
+                            runCatching {
+                                WorkManager.getInstance(context).enqueueUniqueWork(
+                                    "month-widget-catch-up",
+                                    ExistingWorkPolicy.KEEP,
+                                    OneTimeWorkRequestBuilder<MonthWidgetCatchUpWorker>()
+                                        .setInitialDelay(2, TimeUnit.SECONDS)
+                                        .build(),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // What this frame draws, kept so the next refresh can tell whether anything changed. A bare
+            // grid (events for another month) is not recorded.
+            LaunchedEffect(shown, shownEvents) {
+                val pair = shownEvents
+                if (appWidgetId != null && pair != null && pair.first == shown) {
+                    MonthWidgetDrawn.recordDrawn(
+                        context,
+                        appWidgetId,
+                        MonthWidgetDrawn.fingerprint(shown, today, pair.second, overrides, zone),
+                    )
+                }
             }
 
             val step: (Int) -> Unit = { delta ->
                 val current = ChronoUnit.MONTHS.between(thisMonth, shown).toInt()
                 val next = MonthWidgetState.step(today, current, today.toEpochDay(), delta)
-                shown = thisMonth.plusMonths(next.toLong())
+                val target = thisMonth.plusMonths(next.toLong())
+                // On a slow launcher a cached month goes out complete: events first, then the month, so
+                // the tap recomposes once.
+                if (slowHost) cache[target]?.let { shownEvents = target to it }
+                shown = target
                 scope.launch {
                     runCatching {
                         updateAppWidgetState(context, id) { stored ->
@@ -227,6 +321,7 @@ class MonthWidget : GlanceAppWidget() {
             // The title takes the widget back to this month. Same persistence as a step, so a session
             // that restarts doesn't put the user back where they had browsed to.
             val backToThisMonth: () -> Unit = {
+                if (slowHost) cache[thisMonth]?.let { shownEvents = thisMonth to it }
                 shown = thisMonth
                 scope.launch {
                     runCatching {
@@ -244,7 +339,7 @@ class MonthWidget : GlanceAppWidget() {
                     today = today,
                     days = MonthGrid.days(shown, firstDayOfWeek),
                     firstDayOfWeek = firstDayOfWeek,
-                    eventsByDate = if (revealed == shown) loaded[shown].orEmpty() else emptyMap(),
+                    eventsByDate = shownEvents?.takeIf { it.first == shown }?.second.orEmpty(),
                     overrides = overrides,
                     zone = zone,
                     onStep = step,
@@ -261,7 +356,7 @@ class MonthWidget : GlanceAppWidget() {
  * retrying — the caller then keeps whatever it already showed. A revoked permission is an empty
  * month rather than a failure: an empty grid beats crashing the launcher.
  */
-private suspend fun loadMonth(
+internal suspend fun loadMonth(
     context: Context,
     month: YearMonth,
     zone: ZoneId,
@@ -301,7 +396,7 @@ private suspend fun loadMonth(
  * every text row grows, and dividing the leftover space six ways clips the bottom of one chip
  * instead of dropping the last week entirely.
  */
-private data class Geometry(
+internal data class Geometry(
     val headerHeight: Dp,
     val titleSize: TextUnit,
     val pillHeight: Dp,
@@ -339,9 +434,33 @@ private fun MonthBody(
 ) {
     val size = LocalSize.current
     val geo = Geometry.forHeight(size.height)
-    // Floored so a degenerate size reported before layout settles can't hand columnEdges nothing.
+    // Floored so a degenerate size reported before layout settles can't hand the picture nothing.
     val gridWidth = (size.width - CARD_PADDING_H * 2).coerceAtLeast(MIN_GRID_WIDTH)
-    val edges = MonthGrid.columnEdges(gridWidth.value).map { it.dp }
+    val gridHeight = (size.height - CARD_PADDING_V * 2 - geo.headerHeight).coerceAtLeast(MIN_GRID_HEIGHT)
+    val metrics = context.resources.displayMetrics
+    val widthPx = (gridWidth.value * metrics.density).roundToInt().coerceAtLeast(1)
+    val heightPx = (gridHeight.value * metrics.density).roundToInt().coerceAtLeast(1)
+    val scale = MonthGridLayout.bitmapScale(widthPx, heightPx, metrics.widthPixels, metrics.heightPixels)
+    val locale = context.resources.configuration.locales[0]
+
+    val bitmap = remember(month, today, eventsByDate, overrides, zone, firstDayOfWeek, widthPx, heightPx, scale, geo) {
+        renderMonthGrid(
+            context,
+            MonthGridSpec(
+                month = month,
+                today = today,
+                days = days,
+                firstDayOfWeek = firstDayOfWeek,
+                eventsByDate = eventsByDate,
+                overrides = overrides,
+                zone = zone,
+                widthPx = widthPx,
+                heightPx = heightPx,
+                scale = scale,
+            ),
+            geo,
+        )
+    }
 
     Column(
         modifier = GlanceModifier
@@ -361,21 +480,43 @@ private fun MonthBody(
             onBackToThisMonth = onBackToThisMonth,
             context = context,
         )
-        WeekdayRow(firstDayOfWeek, edges)
-        // Six children, bringing the outer column to 8 of its 10. Nothing else may be added here.
-        days.chunked(MonthGrid.DAYS_PER_WEEK).forEach { week ->
-            WeekBlock(
-                modifier = GlanceModifier.defaultWeight(),
-                week = week,
-                month = month,
-                today = today,
-                eventsByDate = eventsByDate,
-                overrides = overrides,
-                zone = zone,
-                geo = geo,
-                edges = edges,
-                context = context,
+        // The grid: one picture, with seven-by-six plain tap targets over it. Two children here,
+        // whatever the month holds; the shape must not depend on data (see the class doc).
+        Box(modifier = GlanceModifier.fillMaxWidth().defaultWeight()) {
+            Image(
+                provider = ImageProvider(bitmap),
+                contentDescription = null,
+                contentScale = ContentScale.FillBounds,
+                modifier = GlanceModifier.fillMaxSize(),
             )
+            Column(modifier = GlanceModifier.fillMaxSize()) {
+                Spacer(modifier = GlanceModifier.fillMaxWidth().height(WEEKDAY_ROW))
+                days.chunked(MonthGrid.DAYS_PER_WEEK).forEach { week ->
+                    Row(modifier = GlanceModifier.fillMaxWidth().defaultWeight()) {
+                        week.forEach { date ->
+                            // Equal weight, never a dp width: fixed-width clickable columns all opened
+                            // Friday on HyperOS (2026-12-20). The description is the day's text in the
+                            // picture, which a screen reader cannot see.
+                            Box(
+                                modifier = GlanceModifier
+                                    .defaultWeight()
+                                    .fillMaxHeight()
+                                    .semantics {
+                                        contentDescription = MonthGridLayout.dayDescription(
+                                            date,
+                                            eventsByDate[date].orEmpty().map { it.title },
+                                            locale,
+                                        )
+                                    }
+                                    // A launcher keeps long-press for itself (move, resize, remove), so a
+                                    // widget cannot have one: the tap opens the day's agenda pop-up, and
+                                    // the pop-up's "Open day" goes on to Today. See DayAgendaActivity.
+                                    .clickable(actionStartActivity(WidgetLaunchIntents.dayAgenda(context, date))),
+                            ) {}
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -410,16 +551,20 @@ private fun Header(
                 fontWeight = FontWeight.Medium,
                 fontFamily = MonthWidgetColors.sans,
             ),
-            // Only clickable while browsing: on this month a tap would do nothing, and a clickable
-            // view that does nothing still eats the touch. No new child, so the 10-child budget of
-            // this row is untouched.
-            modifier = GlanceModifier.defaultWeight().let { m ->
-                if (awayFromThisMonth) {
-                    m.semantics { contentDescription = "Back to this month" }.clickable(onBackToThisMonth)
-                } else {
-                    m
+            // Always clickable, doing nothing on this month: a clickable that toggles with the month
+            // changes the widget tree's shape, and a different shape makes the HyperOS launcher
+            // re-inflate everything (~10 s) instead of reapplying. No new child, so the 10-child
+            // budget of this row is untouched.
+            modifier = GlanceModifier
+                .defaultWeight()
+                .semantics {
+                    contentDescription = if (awayFromThisMonth) {
+                        "Back to this month"
+                    } else {
+                        month.atDay(1).format(if (month.year == today.year) MONTH_ONLY else MONTH_AND_YEAR)
+                    }
                 }
-            },
+                .clickable { if (awayFromThisMonth) onBackToThisMonth() },
         )
         ChevronButton(R.drawable.ic_widget_chevron_left, "Previous month", geo) { onStep(-1) }
         ChevronButton(R.drawable.ic_widget_chevron_right, "Next month", geo) { onStep(+1) }
@@ -474,303 +619,6 @@ private fun ChevronButton(
     }
 }
 
-@Composable
-private fun WeekdayRow(firstDayOfWeek: DayOfWeek, edges: List<Dp>) {
-    val locale = LocalContext.current.resources.configuration.locales[0]
-    Row(modifier = GlanceModifier.fillMaxWidth().height(WEEKDAY_ROW)) {
-        MonthGrid.weekdayOrder(firstDayOfWeek).forEachIndexed { index, day ->
-            Box(
-                modifier = columnsWidth(index, index, edges)
-                    .fillMaxHeight()
-                    .let { if (index > 0) it.background(ImageProvider(R.drawable.widget_month_weekday_rule)) else it },
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = day.getDisplayName(JavaTextStyle.NARROW, locale),
-                    maxLines = 1,
-                    style = TextStyle(
-                        color = MonthWidgetColors.muted,
-                        fontSize = WEEKDAY_TEXT,
-                        fontFamily = MonthWidgetColors.sans,
-                        textAlign = TextAlign.Center,
-                    ),
-                )
-            }
-        }
-    }
-}
-
-/**
- * One week, as two layers.
- *
- * Behind: seven day columns, each carrying the rule down its start edge and the tap that opens that
- * day — so the whole cell is the target, chips included, since nothing in front is clickable and an
- * unclickable view passes the touch through. In front: the rule across the top, the day numbers,
- * then up to [Geometry.chipRows] rows of bands. Separate rows rather than chips inside each day
- * cell, because that is the only way a band can cross columns — see the class doc on [MonthWidget].
- */
-@Composable
-private fun WeekBlock(
-    modifier: GlanceModifier,
-    week: List<LocalDate>,
-    month: YearMonth,
-    today: LocalDate,
-    eventsByDate: Map<LocalDate, List<EventInstance>>,
-    overrides: Map<Long, Int>,
-    zone: ZoneId,
-    geo: Geometry,
-    edges: List<Dp>,
-    context: Context,
-) {
-    Box(modifier = modifier.fillMaxWidth()) {
-        Row(modifier = GlanceModifier.fillMaxSize()) {
-            week.forEachIndexed { index, date ->
-                Box(
-                    modifier = columnsWidth(index, index, edges)
-                        .fillMaxHeight()
-                        .let { if (index > 0) it.background(ImageProvider(R.drawable.widget_month_column_rule)) else it }
-                        // A launcher keeps long-press for itself (move, resize, remove), so a widget
-                        // cannot have one: the tap is what opens the day's agenda pop-up, and the
-                        // pop-up's "Open day" goes on to Today. See DayAgendaActivity.
-                        .clickable(actionStartActivity(WidgetLaunchIntents.dayAgenda(context, date))),
-                ) {}
-            }
-        }
-
-        Column(modifier = GlanceModifier.fillMaxSize()) {
-            Box(GlanceModifier.fillMaxWidth().height(1.dp).background(GRID_RULE)) {}
-
-            Row(modifier = GlanceModifier.fillMaxWidth()) {
-                week.forEachIndexed { index, date ->
-                    DayNumber(
-                        date = date,
-                        inMonth = YearMonth.from(date) == month,
-                        isToday = date == today,
-                        hasEvents = geo.chipRows == 0 && !eventsByDate[date].isNullOrEmpty(),
-                        geo = geo,
-                        modifier = columnsWidth(index, index, edges),
-                    )
-                }
-            }
-
-            if (geo.chipRows > 0) {
-                // Named bands for all-day and multi-day events, dots for timed ones — the Month
-                // page's rule. See MonthChips.layoutWithDots.
-                val layout = MonthChips.layoutWithDots(week, eventsByDate, zone, geo.chipRows, MAX_DOTS)
-                val lastRow = geo.chipRows - 1
-                for (rowIndex in 0 until geo.chipRows) {
-                    val chips = layout.bands.chips.filter { it.row == rowIndex }
-                    // With one row there is no row to give up, so nothing is marked; see
-                    // layoutWithMoreRow.
-                    val more = if (rowIndex == lastRow && geo.chipRows > 1) layout.bands.hidden.keys else emptySet()
-                    val dots = layout.dots.filterValues { it.row == rowIndex }
-                    if (chips.isEmpty() && more.isEmpty() && dots.isEmpty()) continue
-                    ChipRow(
-                        chips = chips,
-                        moreColumns = more,
-                        dots = dots,
-                        overrides = overrides,
-                        geo = geo,
-                        edges = edges,
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DayNumber(
-    date: LocalDate,
-    inMonth: Boolean,
-    isToday: Boolean,
-    hasEvents: Boolean,
-    geo: Geometry,
-    modifier: GlanceModifier,
-) {
-    val color = when {
-        isToday -> MonthWidgetColors.onPill
-        !inMonth -> MonthWidgetColors.outOfMonth
-        else -> MonthWidgetColors.text
-    }
-    Box(modifier = modifier.height(geo.dayRow), contentAlignment = Alignment.Center) {
-        // The disc is a sibling behind the number, not a box around it. Around it, the number would
-        // be laid out inside a square as wide as the row is tall — and "27·" at 12sp is wider than
-        // the 16dp that leaves at the smallest size, so the day carrying the mark is exactly the one
-        // that would lose it.
-        if (isToday) {
-            Box(
-                GlanceModifier
-                    .size(geo.dayRow)
-                    .background(ImageProvider(R.drawable.widget_month_today)),
-            ) {}
-        }
-        Text(
-            // At the smallest size there is no room for a chip, so a day carrying something says so
-            // with a mark against the number.
-            text = if (hasEvents) "${date.dayOfMonth}·" else date.dayOfMonth.toString(),
-            maxLines = 1,
-            style = TextStyle(
-                color = color,
-                fontSize = geo.daySize,
-                fontWeight = if (isToday) FontWeight.Medium else FontWeight.Normal,
-                fontFamily = MonthWidgetColors.sans,
-                textAlign = TextAlign.Center,
-            ),
-        )
-    }
-}
-
-/**
- * The width spanning columns [startColumn]..[lastColumn] of a row, taken from [edges] so every row
- * lines up with every other. A run reaching the last column keeps `defaultWeight()` instead — the
- * safety net for a `LocalSize` that under-reports (see the class doc). On [RowScope] because
- * `defaultWeight()` is only callable there, and every call site is inside a `Row`.
- */
-private fun RowScope.columnsWidth(startColumn: Int, lastColumn: Int, edges: List<Dp>): GlanceModifier =
-    if (lastColumn == MonthGrid.DAYS_PER_WEEK - 1) {
-        GlanceModifier.defaultWeight()
-    } else {
-        GlanceModifier.width(edges[lastColumn + 1] - edges[startColumn])
-    }
-
-/**
- * One row of bands across a week, the `•••` marker in the columns named by [moreColumns], and the
- * timed events' dots in the columns named by [dots].
- *
- * A run is a single box as wide as the columns it covers, so its title has the whole band to sit in.
- * A column no run covers gets a box of that column's width, carrying the marker or the dots when it
- * has them, so the row stays aligned with the day numbers above it.
- */
-@Composable
-private fun ChipRow(
-    chips: List<MonthChip>,
-    moreColumns: Set<Int>,
-    dots: Map<Int, DayDots>,
-    overrides: Map<Long, Int>,
-    geo: Geometry,
-    edges: List<Dp>,
-) {
-    val byStart = chips.associateBy { it.startColumn }
-
-    Row(modifier = GlanceModifier.fillMaxWidth().padding(top = geo.chipGap)) {
-        var column = 0
-        while (column < MonthGrid.DAYS_PER_WEEK) {
-            val chip = byStart[column]
-            if (chip == null) {
-                val dayDots = dots[column]
-                if (dayDots != null && column !in moreColumns) {
-                    Box(
-                        modifier = columnsWidth(column, column, edges).height(geo.chipHeight),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        DotCluster(dayDots, overrides, geo)
-                    }
-                    column++
-                    continue
-                }
-                Box(
-                    modifier = columnsWidth(column, column, edges)
-                        .height(geo.chipHeight)
-                        .padding(start = CHIP_TEXT_PADDING + CHIP_INSET),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    if (column in moreColumns) {
-                        Text(
-                            text = "•••",
-                            maxLines = 1,
-                            style = TextStyle(
-                                color = MonthWidgetColors.muted,
-                                fontSize = geo.chipTextSize,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = MonthWidgetColors.sans,
-                            ),
-                        )
-                    }
-                }
-                column++
-                continue
-            }
-
-            val lastColumn = chip.startColumn + chip.span - 1
-            // A real edge, as opposed to one the week boundary cut. A band running on into the next
-            // week keeps its square end and its full width, so it reads as one event carrying on
-            // rather than as two events touching.
-            val realStart = !chip.continuesBefore
-            val realEnd = !chip.continuesAfter
-            val fill = EventColorResolver.argbFor(chip.event, overrides).orBrand()
-            val onFill = onChipColor(fill)
-
-            Box(
-                modifier = columnsWidth(chip.startColumn, lastColumn, edges)
-                    .height(geo.chipHeight)
-                    .padding(
-                        start = if (realStart) CHIP_INSET else 0.dp,
-                        end = if (realEnd) CHIP_INSET else 0.dp,
-                    ),
-            ) {
-                Box(
-                    modifier = GlanceModifier
-                        .fillMaxSize()
-                        .background(ColorProvider(day = fill, night = fill))
-                        // One view, no internal seam: rounded whenever both ends are real.
-                        .let { m -> if (realStart && realEnd) m.cornerRadius(4.dp) else m },
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    Text(
-                        text = chip.event.title,
-                        maxLines = 1,
-                        style = TextStyle(
-                            color = ColorProvider(day = onFill, night = onFill),
-                            fontSize = geo.chipTextSize,
-                            fontFamily = MonthWidgetColors.sans,
-                        ),
-                        modifier = GlanceModifier.padding(horizontal = CHIP_TEXT_PADDING),
-                    )
-                }
-            }
-            column = lastColumn + 1
-        }
-    }
-}
-
-/**
- * A day's timed events as dots in their own colours, then "+N" when there are more than fit.
- *
- * Each dot is an outer box whose padding is the gap and an inner box carrying the fill — Glance
- * paints a background across a view's own padding, so a padded filled box would just be a bigger
- * dot. At most [MAX_DOTS] dots plus the count: well under the 10-child limit of a `Row`. Rounded
- * only on 31+ (`cornerRadius`); on 29 and 30 a dot is a small square, which still reads as a mark.
- */
-@Composable
-private fun DotCluster(day: DayDots, overrides: Map<Long, Int>, geo: Geometry) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        day.shown.forEach { event ->
-            val fill = EventColorResolver.argbFor(event, overrides).orBrand()
-            Box(GlanceModifier.padding(horizontal = DOT_GAP / 2)) {
-                Box(
-                    GlanceModifier
-                        .size(DOT_SIZE)
-                        .background(ColorProvider(day = fill, night = fill))
-                        .cornerRadius(DOT_SIZE / 2),
-                ) {}
-            }
-        }
-        if (day.extra > 0) {
-            Text(
-                text = "+${day.extra}",
-                maxLines = 1,
-                style = TextStyle(
-                    color = MonthWidgetColors.muted,
-                    fontSize = geo.chipTextSize,
-                    fontFamily = MonthWidgetColors.sans,
-                ),
-                modifier = GlanceModifier.padding(start = DOT_GAP / 2),
-            )
-        }
-    }
-}
-
 /**
  * Colour a provider or the user gave us, guarding against the 0 that unset calendar colours come
  * back as. An event with no colour of its own falls back to the brand green, as `asCalendarColor`
@@ -787,7 +635,7 @@ internal fun Int?.orBrand(): Color =
  * from the user's account and a free colour picker, so they span the whole wheel and one fixed text
  * colour is unreadable on some of them however carefully it is picked.
  */
-private fun onChipColor(fill: Color): Color =
+internal fun onChipColor(fill: Color): Color =
     if (fill.luminance() > 0.179f) WidgetTokens.OnLightFill else WidgetTokens.OnDarkFill
 
 /** Tapping `+` on a month that isn't this one should land on that month, not on today. */
@@ -799,22 +647,24 @@ private val CARD_PADDING_H = 4.dp
 private val CARD_PADDING_V = 8.dp
 /** 7 columns × 20dp — a floor so a degenerate `LocalSize` can never produce zero-width columns. */
 private val MIN_GRID_WIDTH = 140.dp
+private val MIN_GRID_HEIGHT = 120.dp
 /** The pill is a little under twice as wide as it is tall, as in the reference. */
 private const val PILL_ASPECT = 1.75f
-private val WEEKDAY_ROW = 20.dp
-private val WEEKDAY_TEXT = 12.sp
+internal val WEEKDAY_ROW = 20.dp
+internal val WEEKDAY_TEXT = 12.sp
 /** Breathing room either side of a chip, so two single-day chips don't fuse into one band. */
-private val CHIP_INSET = 2.dp
-private val CHIP_TEXT_PADDING = 3.dp
+internal val CHIP_INSET = 2.dp
+internal val CHIP_TEXT_PADDING = 3.dp
 /** Beyond this a day shows [MAX_DOTS] - 1 dots and a "+N", as the Month page does. */
-private const val MAX_DOTS = 4
-private val DOT_SIZE = 5.dp
-private val DOT_GAP = 3.dp
-/** The rule across the top of each week: `widget_month_grid`, which the column rules are drawn in. */
-private val GRID_RULE = ColorProvider(day = Color(0xFF564D60), night = Color(0xFF564D60))
+internal const val MAX_DOTS = 4
+internal val DOT_SIZE = 5.dp
+internal val DOT_GAP = 3.dp
+/** The rules of the grid picture. */
+internal val GRID_RULE_COLOR = Color(0xFF564D60)
 private const val ALPHA_OPAQUE = 0xFF000000.toInt()
 /**
- * How long a newly paged-to month shows its bare grid before its events are drawn. Long enough
+ * How long a newly paged-to month shows its bare grid before its events are drawn, on every
+ * launcher except Xiaomi's ([isSlowWidgetHost]). Long enough
  * for Glance to send the bare frame as its own RemoteViews update rather than coalescing it with
  * the next one; short enough that the events still feel like they follow the tap.
  */
