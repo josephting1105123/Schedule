@@ -2,6 +2,12 @@
 
 The newest version is at the top.
 
+## 1.4.28
+
+- Day at a glance is much lighter on Xiaomi phones: its hours and events are now drawn as one picture, as the Month widget's are.
+- The Agenda and Day at a glance widgets only redraw when something they show has changed, instead of on every calendar sync.
+- On Day at a glance, the outline around the current hour no longer covers its number, and an event in the last hour of a row stays inside its box.
+
 ## 1.4.27
 
 - Tapping a day on the Month widget opens that day. On some Xiaomi phones every tap in a week opened its Friday.

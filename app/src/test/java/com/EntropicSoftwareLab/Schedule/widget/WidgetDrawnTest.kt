@@ -8,7 +8,7 @@ import java.time.LocalDate
 import java.time.YearMonth
 import java.time.ZoneId
 
-class MonthWidgetDrawnTest {
+class WidgetDrawnTest {
 
     private val month = YearMonth.of(2026, 12)
     private val today = LocalDate.of(2026, 12, 20)
@@ -43,7 +43,7 @@ class MonthWidgetDrawnTest {
         t: LocalDate = today,
         overrides: Map<Long, Int> = emptyMap(),
         zone: ZoneId = ZoneId.of("UTC"),
-    ) = MonthWidgetDrawn.fingerprint(m, t, events, overrides, zone)
+    ) = WidgetDrawn.monthFingerprint(m, t, events, overrides, zone)
 
     @Test
     fun `equal inputs give equal fingerprints`() {
@@ -87,16 +87,25 @@ class MonthWidgetDrawnTest {
         assertNotEquals(fp(mapOf(d1 to listOf(event(title = "a")))), split)
     }
 
+    @Test
+    fun `isUnchanged needs a next fingerprint equal to the last`() {
+        assertEquals(true, WidgetDrawn.isUnchanged("a", "a"))
+        assertEquals(false, WidgetDrawn.isUnchanged("a", "b"))
+        assertEquals(false, WidgetDrawn.isUnchanged(null, "a"))
+        assertEquals(false, WidgetDrawn.isUnchanged("a", null))
+        assertEquals(false, WidgetDrawn.isUnchanged(null, null))
+    }
+
     private val hour = 60 * 60_000L
 
     @Test
     fun `parseRecord returns the fingerprint only when fresh`() {
         val now = 100 * hour
-        assertEquals("abc", MonthWidgetDrawn.parseRecord("abc@${now - hour}", now))
-        assertEquals(null, MonthWidgetDrawn.parseRecord("abc@${now - 6 * hour}", now))
-        assertEquals(null, MonthWidgetDrawn.parseRecord("abc@${now + 1}", now))
-        assertEquals(null, MonthWidgetDrawn.parseRecord("garbage", now))
-        assertEquals(null, MonthWidgetDrawn.parseRecord("abc@xyz", now))
-        assertEquals(null, MonthWidgetDrawn.parseRecord(null, now))
+        assertEquals("abc", WidgetDrawn.parseRecord("abc@${now - hour}", now))
+        assertEquals(null, WidgetDrawn.parseRecord("abc@${now - 6 * hour}", now))
+        assertEquals(null, WidgetDrawn.parseRecord("abc@${now + 1}", now))
+        assertEquals(null, WidgetDrawn.parseRecord("garbage", now))
+        assertEquals(null, WidgetDrawn.parseRecord("abc@xyz", now))
+        assertEquals(null, WidgetDrawn.parseRecord(null, now))
     }
 }

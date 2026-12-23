@@ -3,7 +3,6 @@ package com.EntropicSoftwareLab.Schedule.widget
 import android.content.Context
 import android.os.SystemClock
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -18,9 +17,6 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.glance.GlanceId
-import androidx.work.ExistingWorkPolicy
-import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.WorkManager
 import androidx.glance.GlanceModifier
 import androidx.glance.GlanceTheme
 import androidx.glance.Image
@@ -74,7 +70,6 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -154,14 +149,14 @@ class MonthWidget : GlanceAppWidget() {
         appWidgetId: Int,
         throwable: Throwable,
     ) {
-        MonthWidgetDrawn.forget(context, appWidgetId)
+        WidgetDrawn.drawFailed(context, appWidgetId)
         super.onCompositionError(context, glanceId, appWidgetId, throwable)
     }
 
     override suspend fun onDelete(context: Context, glanceId: GlanceId) {
         runCatching { GlanceAppWidgetManager(context).getAppWidgetId(glanceId) }
             .getOrNull()
-            ?.let { MonthWidgetDrawn.forget(context, it) }
+            ?.let { WidgetDrawn.forget(context, it) }
         super.onDelete(context, glanceId)
     }
 
@@ -224,7 +219,7 @@ class MonthWidget : GlanceAppWidget() {
             val scope = rememberCoroutineScope()
             // The generation of the data last put on screen, or -1 for none. A refresh skips a live
             // session and relies on the generation bump, so a session that closes before it has caught
-            // up asks for a catch-up (see the DisposableEffect).
+            // up asks for a catch-up (see [TrackLiveSession]).
             val loadedGeneration = remember {
                 AtomicInteger(if (initialEvents != null) seedGeneration else -1)
             }
@@ -263,39 +258,17 @@ class MonthWidget : GlanceAppWidget() {
                     .forEach { cache.remove(it) }
             }
 
-            DisposableEffect(appWidgetId) {
-                appWidgetId?.let { MonthWidgetDrawn.enterSession(it) }
-                onDispose {
-                    if (appWidgetId != null) {
-                        MonthWidgetDrawn.leaveSession(appWidgetId)
-                        if (!MonthWidgetDrawn.isLive(appWidgetId) &&
-                            loadedGeneration.get() != MonthWidgetCache.generation.value
-                        ) {
-                            // The refresh skipped this session, and it closed before reloading. The delay
-                            // lets it finish closing: an update sent to a closing session is dropped.
-                            runCatching {
-                                WorkManager.getInstance(context).enqueueUniqueWork(
-                                    "month-widget-catch-up",
-                                    ExistingWorkPolicy.KEEP,
-                                    OneTimeWorkRequestBuilder<MonthWidgetCatchUpWorker>()
-                                        .setInitialDelay(2, TimeUnit.SECONDS)
-                                        .build(),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+            TrackLiveSession(context, appWidgetId, loadedGeneration)
 
             // What this frame draws, kept so the next refresh can tell whether anything changed. A bare
             // grid (events for another month) is not recorded.
             LaunchedEffect(shown, shownEvents) {
                 val pair = shownEvents
                 if (appWidgetId != null && pair != null && pair.first == shown) {
-                    MonthWidgetDrawn.recordDrawn(
+                    WidgetDrawn.recordOncePushed(
                         context,
                         appWidgetId,
-                        MonthWidgetDrawn.fingerprint(shown, today, pair.second, overrides, zone),
+                        WidgetDrawn.monthFingerprint(shown, today, pair.second, overrides, zone),
                     )
                 }
             }

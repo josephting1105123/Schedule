@@ -19,6 +19,8 @@ import androidx.glance.semantics.semantics
 import androidx.glance.unit.ColorProvider
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 
 /** Which day the Day at a glance widget shows, how ‹ › move it, and the Agenda list's day sections. Pure; tested. */
 internal object DayWidgetPaging {
@@ -49,11 +51,34 @@ internal object DayWidgetPaging {
     }
 
     /**
+     * At least the width, in [measure]'s units, of any "EEE d MMM" label in [locale]: the widest
+     * weekday, day number and month, plus the two spaces.
+     */
+    fun dayLabelWidthBound(locale: Locale, measure: (String) -> Float): Float {
+        fun widest(pattern: String, dates: List<LocalDate>): Float {
+            val format = DateTimeFormatter.ofPattern(pattern, locale)
+            return dates.maxOf { measure(it.format(format)) }
+        }
+        val january = (1..31).map { LocalDate.of(2024, 1, it) }
+        return widest("EEE", january.take(7)) +
+            widest("d", january) +
+            widest("MMM", (1..12).map { LocalDate.of(2024, it, 1) }) +
+            2 * measure(" ")
+    }
+
+    /**
      * Height in dp of the blank item after a day's rows, so the day fills at least [viewportDp]:
      * viewport minus the header and [rows] rows, never negative.
      */
     fun fillerHeight(viewportDp: Float, headerDp: Float, rowDp: Float, rows: Int): Float =
         (viewportDp - headerDp - rowDp * rows).coerceAtLeast(0f)
+}
+
+/** A tap may run the same lambda once per composed size, and only the first run may move the day. */
+internal class TapGuard {
+    private val last = AtomicReference<Any?>(null)
+
+    fun isNew(tap: Any): Boolean = last.getAndSet(tap) !== tap
 }
 
 /**

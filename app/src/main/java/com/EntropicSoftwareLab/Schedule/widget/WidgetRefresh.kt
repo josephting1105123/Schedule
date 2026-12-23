@@ -1,9 +1,11 @@
 package com.EntropicSoftwareLab.Schedule.widget
 
+import android.appwidget.AppWidgetManager
 import android.content.Context
+import androidx.glance.GlanceId
+import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.GlanceAppWidgetManager
 import androidx.glance.appwidget.state.getAppWidgetState
-import androidx.glance.appwidget.updateAll
 import androidx.glance.state.PreferencesGlanceStateDefinition
 import com.EntropicSoftwareLab.Schedule.data.appearance.EventColorRepository
 import com.EntropicSoftwareLab.Schedule.data.calendar.MonthWidgetState
@@ -77,8 +79,8 @@ class WidgetRefreshWorker(
 /**
  * Redraws all three widgets (Agenda, Day at a glance, Month) whenever the calendar provider
  * changes — a Google sync, another calendar app, this app — without waiting for the 30-minute
- * [WidgetRefreshWorker]. The month widget is skipped when what it would draw is unchanged, or
- * when a live session will reload by itself.
+ * [WidgetRefreshWorker]. Each widget is skipped when what it would draw is unchanged, or when a
+ * live session will reload by itself.
  *
  * A content-URI trigger fires once and is spent, so each run arms the next before it returns.
  * `APPEND_OR_REPLACE` rather than `REPLACE`: this run is itself the unique work, and replacing it
@@ -127,53 +129,93 @@ class CalendarChangeWorker(
 /**
  * Push an update now — call after any write so no widget contradicts the app.
  *
- * Every widget, each in its own `runCatching`: one failing must not skip the others, and a widget
- * type nobody has placed on a launcher still throws from `updateAll` on some hosts. One function
+ * Every widget, each in its own `runCatching`: one failing must not skip the others. One function
  * rather than one call per widget at each site, so a new write path can't refresh half of them.
  *
- * The month widget is the exception to "update everything": it is skipped when what it would draw
- * matches what it last drew ([MonthWidgetDrawn]), because each push costs Xiaomi's launcher seconds
- * and most provider changes touch nothing it shows.
+ * All three widgets are skipped when what they would draw matches what they last drew
+ * ([WidgetDrawn]), because each push costs Xiaomi's launcher seconds and most provider changes
+ * touch nothing they show.
  */
 suspend fun refreshWidgets(context: Context) {
-    // Before any update: a refresh means the calendar may have changed, and the month widget
-    // would otherwise redraw from the neighbour months it warmed before the change.
+    // Before any update: a refresh means the calendar may have changed, and the widgets would
+    // otherwise redraw from the months warmed before the change.
     MonthWidgetCache.clear()
-    runCatching { TodayWidget().updateAll(context) }
+    refreshPlacedWidgets(context)
+}
+
+/** [refreshWidgets] without clearing the cache, of one widget when [onlyAppWidgetId] is set. */
+internal suspend fun refreshPlacedWidgets(context: Context, onlyAppWidgetId: Int? = null) {
+    runCatching { refreshAgendaWidgets(context, onlyAppWidgetId) }
         .onFailure { if (it is CancellationException) throw it }
-    runCatching { DayGlanceWidget().updateAll(context) }
+    runCatching { refreshDayGlanceWidgets(context, onlyAppWidgetId) }
         .onFailure { if (it is CancellationException) throw it }
-    runCatching { refreshMonthWidgets(context) }
+    runCatching { refreshMonthWidgets(context, onlyAppWidgetId) }
         .onFailure { if (it is CancellationException) throw it }
 }
 
 /**
- * Runs [refreshMonthWidgets] alone after a month widget session closed before catching up with a
- * refresh that skipped it. It must not clear the cache or push the other widgets.
+ * Refreshes the widget whose session closed before catching up with a refresh that skipped it (all
+ * widgets when the input names none). It must not clear the cache.
  */
-internal class MonthWidgetCatchUpWorker(
+internal class WidgetCatchUpWorker(
     context: Context,
     params: WorkerParameters,
 ) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
-        try {
-            refreshMonthWidgets(applicationContext)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            // Stale until the next refresh; nothing to retry.
-        }
+        // A failure means stale until the next refresh; nothing to retry.
+        val appWidgetId = inputData
+            .getInt(KEY_APP_WIDGET_ID, AppWidgetManager.INVALID_APPWIDGET_ID)
+            .takeIf { it != AppWidgetManager.INVALID_APPWIDGET_ID }
+        refreshPlacedWidgets(applicationContext, appWidgetId)
         return Result.success()
+    }
+
+    companion object {
+        const val KEY_APP_WIDGET_ID = "appWidgetId"
     }
 }
 
 /**
- * Updates each placed month widget whose drawn frame would change. A widget with a live session is
- * left alone: the session reloads on the generation bump [MonthWidgetCache.clear] just made and
- * pushes only if the data differs.
+ * Updates each placed [widget] whose drawn frame would change. A widget with a live session is left
+ * alone: the session reloads on the generation bump [MonthWidgetCache.clear] just made and pushes
+ * only if the data differs. A null [fingerprint] (the read failed) always updates. With
+ * [onlyAppWidgetId] set, every other widget is left alone.
  */
-internal suspend fun refreshMonthWidgets(context: Context) {
+internal suspend fun refreshIfChanged(
+    context: Context,
+    widget: GlanceAppWidget,
+    onlyAppWidgetId: Int? = null,
+    fingerprint: suspend (GlanceId) -> String?,
+) {
+    val manager = GlanceAppWidgetManager(context)
+    for (glanceId in manager.getGlanceIds(widget.javaClass)) {
+        runCatching {
+            val appWidgetId = manager.getAppWidgetId(glanceId)
+            if (onlyAppWidgetId != null && appWidgetId != onlyAppWidgetId) return@runCatching
+            if (WidgetDrawn.isLive(appWidgetId)) return@runCatching
+            val next = fingerprint(glanceId)
+            if (WidgetDrawn.isUnchanged(next, WidgetDrawn.lastDrawn(context, appWidgetId))) {
+                return@runCatching
+            }
+            widget.update(context, glanceId)
+        }.onFailure { if (it is CancellationException) throw it }
+    }
+}
+
+internal suspend fun refreshAgendaWidgets(context: Context, onlyAppWidgetId: Int? = null) {
+    refreshIfChanged(context, TodayWidget(), onlyAppWidgetId) {
+        loadAgenda(context, LocalDate.now())?.fingerprint(WidgetDrawn.environment(context))
+    }
+}
+
+internal suspend fun refreshDayGlanceWidgets(context: Context, onlyAppWidgetId: Int? = null) {
+    refreshIfChanged(context, DayGlanceWidget(), onlyAppWidgetId) {
+        loadTodayFrame(context)?.fingerprint(WidgetDrawn.environment(context))
+    }
+}
+
+internal suspend fun refreshMonthWidgets(context: Context, onlyAppWidgetId: Int? = null) {
     val zone = ZoneId.systemDefault()
     val today = LocalDate.now()
     val firstDayOfWeek = WeekPaging.FIRST_DAY
@@ -184,25 +226,14 @@ internal suspend fun refreshMonthWidgets(context: Context) {
     } catch (e: Exception) {
         emptyMap()
     }
-    val manager = GlanceAppWidgetManager(context)
-    for (glanceId in manager.getGlanceIds(MonthWidget::class.java)) {
-        runCatching {
-            val appWidgetId = manager.getAppWidgetId(glanceId)
-            if (MonthWidgetDrawn.isLive(appWidgetId)) return@runCatching
-            val prefs = getAppWidgetState(context, PreferencesGlanceStateDefinition, glanceId)
-            val month = MonthWidgetState.monthFor(
-                today,
-                prefs[MonthWidgetKeys.OFFSET] ?: 0,
-                prefs[MonthWidgetKeys.OFFSET_DAY] ?: 0L,
-            )
-            val data = loadMonth(context, month, zone, firstDayOfWeek)
-            if (data != null &&
-                MonthWidgetDrawn.fingerprint(month, today, data, overrides, zone) ==
-                MonthWidgetDrawn.lastDrawn(context, appWidgetId)
-            ) {
-                return@runCatching
-            }
-            MonthWidget().update(context, glanceId)
-        }.onFailure { if (it is CancellationException) throw it }
+    refreshIfChanged(context, MonthWidget(), onlyAppWidgetId) { glanceId ->
+        val prefs = getAppWidgetState(context, PreferencesGlanceStateDefinition, glanceId)
+        val month = MonthWidgetState.monthFor(
+            today,
+            prefs[MonthWidgetKeys.OFFSET] ?: 0,
+            prefs[MonthWidgetKeys.OFFSET_DAY] ?: 0L,
+        )
+        loadMonth(context, month, zone, firstDayOfWeek)
+            ?.let { WidgetDrawn.monthFingerprint(month, today, it, overrides, zone) }
     }
 }

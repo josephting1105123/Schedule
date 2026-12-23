@@ -1,8 +1,11 @@
 package com.EntropicSoftwareLab.Schedule.widget
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 
 class DayWidgetPagingTest {
@@ -54,6 +57,39 @@ class DayWidgetPagingTest {
     }
 
     @Test
+    fun `each tap moves one day however often its lambda runs`() {
+        val guard = TapGuard()
+        var day = today
+        // The widget's step: the guard first, then count from the shared day.
+        fun run(tap: Any, delta: Int) {
+            if (!guard.isNew(tap)) return
+            val offset = DayWidgetPaging.step(
+                today = today,
+                offset = ChronoUnit.DAYS.between(today, day).toInt(),
+                offsetDay = today.toEpochDay(),
+                delta = delta,
+            )
+            day = today.plusDays(offset.toLong())
+        }
+
+        val first = Any()
+        run(first, 1)
+        run(first, 1)
+        assertEquals(today.plusDays(1), day)
+
+        run(Any(), 1)
+        assertEquals(today.plusDays(2), day)
+
+        run(Any(), -1)
+        run(Any(), -1)
+        assertEquals(today, day)
+
+        run(Any(), 1)
+        run(Any(), -1)
+        assertEquals(today, day)
+    }
+
+    @Test
     fun `agendaDayHeader labels today and tomorrow, then plain dates`() {
         val saved = Locale.getDefault()
         try {
@@ -66,6 +102,28 @@ class DayWidgetPagingTest {
         } finally {
             Locale.setDefault(saved)
         }
+    }
+
+    @Test
+    fun `dayLabelWidthBound covers every date's label`() {
+        val measure = { text: String -> text.length.toFloat() }
+        val first = LocalDate.of(2024, 1, 1)
+        val days = ChronoUnit.DAYS.between(first, LocalDate.of(2028, 1, 1))
+        for (locale in listOf(Locale.ENGLISH, Locale.GERMAN, Locale.SIMPLIFIED_CHINESE)) {
+            val bound = DayWidgetPaging.dayLabelWidthBound(locale, measure)
+            val format = DateTimeFormatter.ofPattern("EEE d MMM", locale)
+            for (i in 0 until days) {
+                val label = first.plusDays(i).format(format)
+                assertTrue("$locale $label > $bound", measure(label) <= bound)
+            }
+        }
+    }
+
+    @Test
+    fun `dayLabelWidthBound adds the widest parts and two spaces`() {
+        // "Mon" + "31" + "Jan" + two spaces.
+        val bound = DayWidgetPaging.dayLabelWidthBound(Locale.ENGLISH) { it.length.toFloat() }
+        assertEquals(10f, bound, 0.001f)
     }
 
     @Test
