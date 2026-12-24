@@ -2,6 +2,12 @@
 
 The newest version is at the top.
 
+## 1.4.29
+
+- Tasks now sync only to a calendar you have picked in Settings. A calendar is no longer used just because it is named "Tasks".
+- If your tasks already sync to a calendar you own, that carries on. If the calendar belongs to someone else and was shared with you, pick it in Settings to keep syncing.
+- An event that runs for a very long time no longer makes the Month and Week pages or the Month widget close or freeze.
+
 ## 1.4.28
 
 - Day at a glance is much lighter on Xiaomi phones: its hours and events are now drawn as one picture, as the Month widget's are.
