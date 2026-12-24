@@ -882,11 +882,12 @@ class CalendarRepository(
         // The cap and the tail go in one batch, which the provider runs as one transaction. The cap
         // removes the old later occurrences, so a tail insert failing on its own would lose every
         // later event.
+        val reminders = remindersOf(details.eventId) ?: return false
         val ops = capOps(details, row, capped, cutMillis(cut, zone, details.allDay)) ?: return false
         return applied(
             ops + ContentProviderOperation.newInsert(CalendarContract.Events.CONTENT_URI)
                 .withValues(tailValues)
-                .build(),
+                .build() + reminderInserts(reminders, ops.size),
         )
     }
 
@@ -988,6 +989,29 @@ class CalendarRepository(
             }
         }
         return ops
+    }
+
+    /** (METHOD, MINUTES) of each reminder on [eventId], or null when they can't be read. */
+    private fun remindersOf(eventId: Long): List<Pair<Int, Int>>? =
+        resolver.query(
+            CalendarContract.Reminders.CONTENT_URI,
+            arrayOf(CalendarContract.Reminders.METHOD, CalendarContract.Reminders.MINUTES),
+            "${CalendarContract.Reminders.EVENT_ID} = ?",
+            arrayOf(eventId.toString()),
+            null,
+        )?.use { c ->
+            buildList { while (c.moveToNext()) add(c.getInt(0) to c.getInt(1)) }
+        }
+
+    private fun reminderInserts(
+        reminders: List<Pair<Int, Int>>,
+        eventIndex: Int,
+    ): List<ContentProviderOperation> = reminders.map { (method, minutes) ->
+        ContentProviderOperation.newInsert(CalendarContract.Reminders.CONTENT_URI)
+            .withValue(CalendarContract.Reminders.METHOD, method)
+            .withValue(CalendarContract.Reminders.MINUTES, minutes)
+            .withValueBackReference(CalendarContract.Reminders.EVENT_ID, eventIndex)
+            .build()
     }
 
     /** Runs [ops] as one batch; false when the provider refused it and nothing was written. */
@@ -1233,17 +1257,7 @@ class CalendarRepository(
         ).use { c ->
             buildList { while (c.moveToNext()) add(c.getString(0)) }
         }
-        val reminders = checkNotNull(
-            resolver.query(
-                CalendarContract.Reminders.CONTENT_URI,
-                arrayOf(CalendarContract.Reminders.METHOD, CalendarContract.Reminders.MINUTES),
-                "${CalendarContract.Reminders.EVENT_ID} = ?",
-                arrayOf(eventId.toString()),
-                null,
-            ),
-        ).use { c ->
-            buildList { while (c.moveToNext()) add(c.getInt(0) to c.getInt(1)) }
-        }
+        val reminders = checkNotNull(remindersOf(eventId))
         return checkNotNull(resolver.query(uri, projection, null, null, null)).use { c ->
             if (!c.moveToFirst() || c.getInt(0) == 1) return@use null
             fun intOrNull(column: Int): Int? = if (c.isNull(column)) null else c.getInt(column)
@@ -1434,13 +1448,7 @@ class CalendarRepository(
                 ops += ContentProviderOperation.newInsert(CalendarContract.Events.CONTENT_URI)
                     .withValues(copy)
                     .build()
-                source.reminders.forEach { (method, minutes) ->
-                    ops += ContentProviderOperation.newInsert(CalendarContract.Reminders.CONTENT_URI)
-                        .withValue(CalendarContract.Reminders.METHOD, method)
-                        .withValue(CalendarContract.Reminders.MINUTES, minutes)
-                        .withValueBackReference(CalendarContract.Reminders.EVENT_ID, copyIndex)
-                        .build()
-                }
+                ops += reminderInserts(source.reminders, copyIndex)
                 ops += when {
                     thisEvent -> ContentProviderOperation.newInsert(
                         Uri.withAppendedPath(

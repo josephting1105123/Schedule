@@ -4,6 +4,7 @@ The newest version is at the top.
 
 ## 1.4.30
 
+- "This and following" keeps the event's reminders on the later events.
 - You can move an existing event to another calendar. Events with guests can't be moved, and Meet links and attachments stay behind.
 - "This and following" no longer leaves the old later events behind as duplicates.
 - Saving a repeating event keeps its repeat rule when you didn't change the time, date or repeat, so removed dates stay removed.
