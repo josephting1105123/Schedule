@@ -12,6 +12,9 @@ import com.EntropicSoftwareLab.Schedule.data.calendar.CalendarRepository
 import com.EntropicSoftwareLab.Schedule.data.calendar.UploadTimingEntry
 import com.EntropicSoftwareLab.Schedule.data.calendar.UploadTimingRepository
 import com.EntropicSoftwareLab.Schedule.data.settings.SettingsRepository
+import com.EntropicSoftwareLab.Schedule.data.task.TaskRepository
+import com.EntropicSoftwareLab.Schedule.data.task.TaskSync
+import com.EntropicSoftwareLab.Schedule.data.task.TaskSyncConsent
 import com.EntropicSoftwareLab.Schedule.di.AppContainer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -34,6 +37,9 @@ data class SettingsUiState(
     val allCalendars: List<CalendarInfo> = emptyList(),
     /** Per account, when its current upload started waiting and how long the last one took. */
     val uploadTimings: Map<CalendarAccount, UploadTimingEntry> = emptyMap(),
+    /** The calendars tasks could be synced to, and the one they are (null = off). */
+    val taskCalendars: List<CalendarInfo> = emptyList(),
+    val taskCalendarId: Long? = null,
 ) {
     val selectedCalendar: CalendarInfo?
         get() = calendars.firstOrNull { it.id == selectedCalendarId }
@@ -44,6 +50,8 @@ class SettingsViewModel(
     private val settings: SettingsRepository,
     private val accountPrefs: AccountPrefsRepository,
     private val uploadTiming: UploadTimingRepository,
+    private val tasks: TaskRepository,
+    private val taskSync: TaskSync,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(SettingsUiState())
@@ -79,6 +87,29 @@ class SettingsViewModel(
             val accounts = repository.calendarAccounts().distinct()
             val all = repository.listCalendars()
             _state.update { it.copy(phoneAccounts = accounts, allCalendars = all) }
+        }
+        loadTaskCalendars()
+    }
+
+    private suspend fun loadTaskCalendars() {
+        runCatching {
+            val found = repository.taskCalendars()
+            val last = tasks.lastSyncCalendarId()
+            // Read last, so a slow calendar query can't put an old choice back on screen.
+            val stored = settings.taskCalendarChoice.first()
+            val chosen = TaskSyncConsent.choose(found, stored, last)
+            _state.update { it.copy(taskCalendars = found, taskCalendarId = chosen?.id) }
+        }
+    }
+
+    fun refreshTaskCalendars() {
+        viewModelScope.launch { loadTaskCalendars() }
+    }
+
+    fun setTaskCalendar(c: CalendarInfo?) {
+        viewModelScope.launch {
+            taskSync.choose(c)
+            loadTaskCalendars()
         }
     }
 
@@ -151,6 +182,8 @@ class SettingsViewModel(
                     settings = container.settingsRepository,
                     accountPrefs = container.accountPrefsRepository,
                     uploadTiming = container.uploadTimingRepository,
+                    tasks = container.taskRepository,
+                    taskSync = container.taskSync,
                 ) as T
         }
     }

@@ -27,6 +27,7 @@ class SettingsRepository(private val context: Context) {
         val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
         val GEMINI_MODEL = stringPreferencesKey("gemini_model")
         val ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
+        val TASK_CALENDAR = stringPreferencesKey("task_calendar")
     }
 
     /** null until the user (or first-launch defaulting) picks one. */
@@ -35,6 +36,19 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setDefaultCalendarId(id: Long) {
         context.dataStore.edit { it[Keys.DEFAULT_CALENDAR_ID] = id }
+    }
+
+    /**
+     * The calendar the user picked for task sync, as stored by
+     * [com.EntropicSoftwareLab.Schedule.data.task.TaskSyncConsent]; null until there is a choice.
+     * Kept here, not in the tasks store: a corrupt tasks file is replaced with an empty one and
+     * the sync history can be cleared, and neither may undo the user's choice.
+     */
+    val taskCalendarChoice: Flow<String?> =
+        context.dataStore.data.map { it[Keys.TASK_CALENDAR] }
+
+    suspend fun setTaskCalendarChoice(value: String) {
+        context.dataStore.edit { it[Keys.TASK_CALENDAR] = value }
     }
 
     /** True once the user has finished the first-open privacy and permissions pages. */

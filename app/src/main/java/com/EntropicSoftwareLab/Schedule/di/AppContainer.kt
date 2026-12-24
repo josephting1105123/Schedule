@@ -123,10 +123,12 @@ class AppContainer(context: Context) {
     }
 
     /**
-     * Mirrors tasks to the calendar named Tasks, both ways. That calendar is the go-between with
+     * Mirrors tasks to the picked calendar named Tasks, both ways. That calendar is the go-between with
      * Jarvis, which reads and writes the same one; nothing here talks to Jarvis directly.
      */
-    val taskSync: TaskSync by lazy { TaskSync(taskRepository, calendarRepository) }
+    val taskSync: TaskSync by lazy {
+        TaskSync(taskRepository, calendarRepository, settingsRepository)
+    }
 
     /**
      * The colour this app shows for an event, which the provider's 24-colour palette no longer

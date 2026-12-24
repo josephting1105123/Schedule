@@ -396,7 +396,14 @@ class MonthViewModel(
         val (byDate, colours) = withContext(Dispatchers.Default) {
             // A multi-day event has to appear on every day it covers, not just the day it starts. It
             // also sits in both months' cache entries when it crosses a boundary, so collapse those.
-            val grouped = MonthChips.byDate(events.distinctBy { it.instanceId }, zone)
+            val grouped = MonthChips.byDate(
+                events.distinctBy { it.instanceId },
+                zone,
+                from = center.minusMonths(PUBLISHED_RADIUS).atDay(1)
+                    .minusDays(MonthChips.SPREAD_MARGIN_DAYS),
+                toExclusive = center.plusMonths(PUBLISHED_RADIUS + 1).atDay(1)
+                    .plusDays(MonthChips.SPREAD_MARGIN_DAYS),
+            )
             grouped to BrandColorAssignment.forDates(grouped, overrides, BRAND_PALETTE)
         }
         // The user may have swiped on while that ran; a stale window must not overwrite theirs.

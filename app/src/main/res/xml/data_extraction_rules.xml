@@ -8,10 +8,12 @@
   then update or delete it. Birthdays come back from Google's calendar anyway.
   Tasks and settings stay included. Two included stores do hold a calendar id, and
   both are safe to restore, so don't "fix" this by excluding them:
-  - schedule_settings: default_calendar_id (SettingsRepository.kt:19). It only preselects the
-    calendar dropdown, which the user sees before saving.
-  - tasks: syncCalendarId (TaskRepository.kt:37). When it differs from the real "Tasks" calendar,
-    TaskSync.kt:64 empties the known-set, so nothing is deleted.
+  - schedule_settings: default_calendar_id. It only preselects the calendar dropdown, which the
+    user sees before saving. The same file holds task_calendar, which names an account and a
+    calendar (by row id outside Google accounts). It can only match a "Tasks" calendar in that
+    same account, so it is safe to restore.
+  - tasks: syncCalendarId. When it differs from the real "Tasks" calendar, TaskSync empties the
+    known-set, so nothing is deleted.
 -->
 <data-extraction-rules>
     <cloud-backup>

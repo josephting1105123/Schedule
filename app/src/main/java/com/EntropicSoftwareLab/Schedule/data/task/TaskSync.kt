@@ -1,15 +1,19 @@
 package com.EntropicSoftwareLab.Schedule.data.task
 
 import android.util.Log
+import com.EntropicSoftwareLab.Schedule.data.calendar.CalendarInfo
 import com.EntropicSoftwareLab.Schedule.data.calendar.CalendarRepository
+import com.EntropicSoftwareLab.Schedule.data.settings.SettingsRepository
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.time.ZoneId
 import java.util.UUID
 
 /**
- * Runs one two-way sync between the stored tasks and the "Tasks" calendar. The decisions are
+ * Runs one two-way sync between the stored tasks and the "Tasks" calendar the user picked
+ * ([TaskSyncConsent]). The decisions are
  * [TaskSyncPlan]'s; this class only gathers the inputs, applies the result, and works out what to
  * remember afterwards.
  *
@@ -21,6 +25,7 @@ import java.util.UUID
 class TaskSync(
     private val tasks: TaskRepository,
     private val calendar: CalendarRepository,
+    private val settings: SettingsRepository,
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     private val mutex = Mutex()
@@ -44,8 +49,17 @@ class TaskSync(
         }
     }
 
+    /** Stores the user's pick, null meaning don't sync. Waits for a running pass to finish. */
+    suspend fun choose(c: CalendarInfo?) = mutex.withLock {
+        settings.setTaskCalendarChoice(c?.let(TaskSyncConsent::key) ?: TaskSyncConsent.OFF)
+    }
+
     private suspend fun syncOnce() {
-        val cal = calendar.taskCalendar() ?: return
+        val choice = settings.taskCalendarChoice.first()
+        val cal = TaskSyncConsent.choose(calendar.taskCalendars(), choice, tasks.lastSyncCalendarId())
+            ?: return
+        // An install from before the setting: keep what it was already syncing with.
+        if (choice == null) settings.setTaskCalendarChoice(TaskSyncConsent.key(cal))
         // Null means the query failed. Reading that as "no tasks" would, with a stale known set,
         // look like every task having been deleted on the other side.
         val rows = calendar.taskEventRows(cal.id) ?: return

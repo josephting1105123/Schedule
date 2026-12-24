@@ -19,6 +19,11 @@ data class CalendarInfo(
     val ownerAccount: String = "",
     /** Whether the phone syncs this calendar (`SYNC_EVENTS`); a calendar left off keeps stale rows. */
     val syncEvents: Boolean = true,
+    /**
+     * Access level of at least `CAL_ACCESS_OWNER`. Google's "manage sharing" grant may report this
+     * too, so it does not prove who made the calendar.
+     */
+    val isOwner: Boolean = false,
 )
 
 /** An account that owns at least one calendar on the phone. */

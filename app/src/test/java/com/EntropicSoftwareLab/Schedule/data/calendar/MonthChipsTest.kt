@@ -22,6 +22,10 @@ class MonthChipsTest {
     /** Monday 10 August 2026 through Sunday the 16th. */
     private val week: List<LocalDate> = (0L..6L).map { LocalDate.of(2026, 8, 10).plusDays(it) }
 
+    /** A range wide enough to hold every event these tests build. */
+    private val rangeFrom = LocalDate.of(2026, 1, 1)
+    private val rangeTo = LocalDate.of(2027, 1, 1)
+
     private fun timed(
         id: Long,
         start: LocalDateTime,
@@ -64,7 +68,7 @@ class MonthChipsTest {
         LocalDate.of(2026, 8, day).atTime(hour, 0)
 
     private fun layoutOf(vararg events: EventInstance, maxRows: Int = 2): WeekChips =
-        MonthChips.layout(week, MonthChips.byDate(events.toList(), zone), zone, maxRows)
+        MonthChips.layout(week, MonthChips.byDate(events.toList(), zone, rangeFrom, rangeTo), zone, maxRows)
 
     private fun WeekChips.chipFor(title: String): MonthChip =
         chips.single { it.event.title == title }
@@ -118,12 +122,47 @@ class MonthChipsTest {
     @Test
     fun `a multi-day event appears on every day it covers`() {
         val trip = allDay(1, LocalDate.of(2026, 8, 10), LocalDate.of(2026, 8, 13))
-        val byDate = MonthChips.byDate(listOf(trip), zone)
+        val byDate = MonthChips.byDate(listOf(trip), zone, rangeFrom, rangeTo)
         assertEquals(
             listOf(LocalDate.of(2026, 8, 10), LocalDate.of(2026, 8, 11), LocalDate.of(2026, 8, 12)),
             byDate.keys.sorted(),
         )
         assertTrue(byDate.values.all { it == listOf(trip) })
+    }
+
+    private fun weekKeys(event: EventInstance): List<LocalDate> =
+        MonthChips.byDate(listOf(event), zone, week.first(), week.last().plusDays(1)).keys.sorted()
+
+    @Test
+    fun `an event spanning decades is spread only over the days asked for`() {
+        val endless = allDay(1, LocalDate.of(2026, 1, 1), LocalDate.of(2100, 1, 1))
+        assertEquals(week, weekKeys(endless))
+    }
+
+    @Test
+    fun `an event ending on the first day asked for keeps that one day`() {
+        val event = allDay(1, LocalDate.of(2026, 8, 1), LocalDate.of(2026, 8, 11))
+        assertEquals(listOf(week.first()), weekKeys(event))
+    }
+
+    @Test
+    fun `an event starting on the last day asked for keeps that one day`() {
+        val event = allDay(1, LocalDate.of(2026, 8, 16), LocalDate.of(2026, 8, 20))
+        assertEquals(listOf(week.last()), weekKeys(event))
+    }
+
+    @Test
+    fun `an event wholly outside the days asked for gets no day`() {
+        val before = allDay(1, LocalDate.of(2026, 8, 1), LocalDate.of(2026, 8, 10))
+        val after = allDay(2, LocalDate.of(2026, 8, 17), LocalDate.of(2026, 8, 20))
+        assertTrue(weekKeys(before).isEmpty())
+        assertTrue(weekKeys(after).isEmpty())
+    }
+
+    @Test
+    fun `a timed event ending at midnight on the first day asked for gets no day`() {
+        val event = timed(1, at(9, 22), week.first().atStartOfDay())
+        assertTrue(weekKeys(event).isEmpty())
     }
 
     // --- layout ----------------------------------------------------------------------------------
@@ -267,7 +306,7 @@ class MonthChipsTest {
     // --- layoutWithMoreRow: the widget's "•••" ---------------------------------------------------
 
     private fun moreOf(vararg events: EventInstance, maxRows: Int = 2): WeekChips =
-        MonthChips.layoutWithMoreRow(week, MonthChips.byDate(events.toList(), zone), zone, maxRows)
+        MonthChips.layoutWithMoreRow(week, MonthChips.byDate(events.toList(), zone, rangeFrom, rangeTo), zone, maxRows)
 
     @Test
     fun `a day that fits keeps every row for chips`() {
@@ -350,7 +389,7 @@ class MonthChipsTest {
     // --- layoutWithDots: the widget's bands-and-dots week ----------------------------------------
 
     private fun dotsOf(vararg events: EventInstance, maxRows: Int = 2, maxDots: Int = 4): WeekWithDots =
-        MonthChips.layoutWithDots(week, MonthChips.byDate(events.toList(), zone), zone, maxRows, maxDots)
+        MonthChips.layoutWithDots(week, MonthChips.byDate(events.toList(), zone, rangeFrom, rangeTo), zone, maxRows, maxDots)
 
     @Test
     fun `a timed event is a dot on the widget, not a named chip`() {

@@ -1187,18 +1187,17 @@ class CalendarRepository(
     // ---- the Tasks calendar (Jarvis sync) ----------------------------------
 
     /**
-     * The calendar tasks are mirrored to: one named "Tasks" ([CalendarFilter.isTaskCalendar]) that
-     * the user can write to, on an added account. Null when there is none, and tasks stay on the
-     * phone until there is.
+     * The calendars tasks may be mirrored to: each one named "Tasks"
+     * ([CalendarFilter.isTaskCalendar]) that the user can write to, on an added account. A name is
+     * not consent, so which one (if any) is used is [com.EntropicSoftwareLab.Schedule.data.task.TaskSyncConsent.choose]'s decision.
      *
      * Its own Calendars query, not [listCalendars], which only returns `VISIBLE = 1` rows: the user
      * may untick the calendar in Google Calendar to keep it off their screen, and it must still
      * sync. A calendar the phone does not sync ([CalendarFilter.synced], i.e. `SYNC_EVENTS = 0` on a
      * Google account) is skipped: its rows never travel, so mirroring to it would report success
-     * while nothing reached Jarvis. If several match, a synced account's beats a LOCAL one, then
-     * the lowest id.
+     * while nothing reached Jarvis. Synced accounts' calendars come before LOCAL ones, then by id.
      */
-    suspend fun taskCalendar(): CalendarInfo? = withContext(io) {
+    suspend fun taskCalendars(): List<CalendarInfo> = withContext(io) {
         val projection = arrayOf(
             CalendarContract.Calendars._ID,
             CalendarContract.Calendars.CALENDAR_DISPLAY_NAME,
@@ -1230,6 +1229,7 @@ class CalendarRepository(
                     isWritable = access >= CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR,
                     ownerAccount = c.getString(7) ?: "",
                     syncEvents = c.getInt(8) == 1,
+                    isOwner = access >= CalendarContract.Calendars.CAL_ACCESS_OWNER,
                 )
                 if (CalendarFilter.isTaskCalendar(info)) found += info
             }
@@ -1240,7 +1240,6 @@ class CalendarRepository(
                 compareBy<CalendarInfo> { it.accountType == CalendarContract.ACCOUNT_TYPE_LOCAL }
                     .thenBy { it.id },
             )
-            .firstOrNull()
     }
 
     /**

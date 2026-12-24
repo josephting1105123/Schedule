@@ -41,7 +41,7 @@
     <string name="onboarding_point_offline_title">No internet access</string>
     <string name="onboarding_point_offline_body">No internet permission, so it can\'t send anything.</string>
     <string name="onboarding_point_local_title">App data stays on your phone</string>
-    <string name="onboarding_point_local_body">Settings and your lists are kept in the app\'s private storage. Events, tasks and birthdays are also written to your calendar.</string>
+    <string name="onboarding_point_local_body">Settings and your lists are kept in the app\'s private storage. Events and birthdays are also written to your calendar, and tasks too if you pick a calendar for them in Settings.</string>
     <string name="onboarding_point_nothing_title">Nothing collected</string>
     <string name="onboarding_point_nothing_body">No account, ads, analytics or crash reports.</string>
     <string name="onboarding_point_google_title">Your calendar syncs through Google</string>
@@ -110,6 +110,13 @@
     <string name="settings_default_calendar">Default calendar</string>
     <string name="settings_none_available">None available</string>
     <string name="settings_new_events_hint">New events are added here and sync through that account.</string>
+    <string name="settings_task_sync">Sync tasks to</string>
+    <string name="settings_task_sync_off">Off</string>
+    <string name="settings_task_sync_hint">Your tasks stay on this phone unless you pick a calendar.</string>
+    <string name="settings_task_sync_title">Sync tasks to a calendar?</string>
+    <string name="settings_task_sync_body">Your tasks and their notes will be copied to the calendar you pick. Anyone it is shared with can read and change them. If you didn\'t create a calendar here, don\'t pick it.</string>
+    <string name="settings_task_sync_shared">Shared with you by someone else</string>
+    <string name="settings_task_sync_dont">Don\'t sync tasks</string>
     <string name="settings_sync_title">Calendar sync</string>
     <string name="settings_hide_sync_details">Hide sync details</string>
     <string name="settings_show_sync_details">Show sync details</string>

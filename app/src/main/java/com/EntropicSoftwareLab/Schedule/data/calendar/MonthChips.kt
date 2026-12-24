@@ -59,6 +59,13 @@ data class WeekWithDots(
 object MonthChips {
 
     /**
+     * How far past the days on show callers of [byDate] still spread events. Brand colours are
+     * assigned from an event's first listed day, so the margin keeps an ordinary trip starting just
+     * before the window the same colour.
+     */
+    const val SPREAD_MARGIN_DAYS = 31L
+
+    /**
      * The local days [event] covers.
      *
      * An end landing exactly on midnight belongs to the previous day — both for an all-day event,
@@ -93,13 +100,22 @@ object MonthChips {
      *
      * A multi-day event has to appear on each day it covers or it vanishes from the grid after its
      * first cell. Order within a day is the order [events] arrived in.
+     *
+     * Only days from [from] up to but not including [toExclusive] get an entry. A calendar can hold
+     * an event spanning thousands of years, and one entry per day of it runs out of memory.
      */
-    fun byDate(events: List<EventInstance>, zone: ZoneId): Map<LocalDate, List<EventInstance>> {
+    fun byDate(
+        events: List<EventInstance>,
+        zone: ZoneId,
+        from: LocalDate,
+        toExclusive: LocalDate,
+    ): Map<LocalDate, List<EventInstance>> {
         val byDate = mutableMapOf<LocalDate, MutableList<EventInstance>>()
         for (event in events) {
             val span = daySpan(event, zone)
-            var day = span.first
-            while (!day.isAfter(span.last)) {
+            var day = maxOf(span.first, from)
+            val last = minOf(span.last, toExclusive.minusDays(1))
+            while (!day.isAfter(last)) {
                 byDate.getOrPut(day) { mutableListOf() }.add(event)
                 day = day.plusDays(1)
             }

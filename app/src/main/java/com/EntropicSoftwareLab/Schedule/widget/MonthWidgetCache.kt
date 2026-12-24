@@ -104,7 +104,12 @@ internal object MonthWidgetCache {
             calendar.eventsInRange(days.first(), days.last().plusDays(1), zone),
             suppressed,
         )
-        val byDate = MonthChips.byDate(events, zone)
+        val byDate = MonthChips.byDate(
+            events,
+            zone,
+            from = days.first().minusDays(MonthChips.SPREAD_MARGIN_DAYS),
+            toExclusive = days.last().plusDays(1 + MonthChips.SPREAD_MARGIN_DAYS),
+        )
         if (_generation.value == gen) {
             val entry = Entry(nowMillis, byDate)
             entries[key] = entry

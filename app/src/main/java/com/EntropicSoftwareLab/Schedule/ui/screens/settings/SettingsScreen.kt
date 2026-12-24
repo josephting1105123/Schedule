@@ -20,8 +20,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.People
@@ -54,9 +57,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.EntropicSoftwareLab.Schedule.R
+import com.EntropicSoftwareLab.Schedule.data.accounts.AccountPrefs
 import com.EntropicSoftwareLab.Schedule.data.accounts.AddedAccount
 import com.EntropicSoftwareLab.Schedule.data.accounts.CalendarFilter
 import com.EntropicSoftwareLab.Schedule.data.calendar.CalendarAccount
+import com.EntropicSoftwareLab.Schedule.data.calendar.CalendarInfo
 import com.EntropicSoftwareLab.Schedule.di.LocalAppContainer
 import com.EntropicSoftwareLab.Schedule.ui.components.AppDivider
 import com.EntropicSoftwareLab.Schedule.ui.components.CalendarPickerMenu
@@ -80,6 +85,7 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
     /** The account whose name is being edited, or null. */
     var renaming by remember { mutableStateOf<AddedAccount?>(null) }
     var addingAccount by remember { mutableStateOf(false) }
+    var pickingTaskCalendar by remember { mutableStateOf(false) }
 
     // Android's own account chooser, which is the only thing that makes an account visible to this
     // app for good; the card re-reads when it closes, whichever way.
@@ -88,7 +94,10 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
         vm.refreshSyncStatus()
     }
     // Back from phone sync settings (or anywhere else), the card re-reads so it never keeps a stale warning.
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.refreshSyncStatus() }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        vm.refreshSyncStatus()
+        vm.refreshTaskCalendars()
+    }
     val launchChooser: (String, String) -> Unit = { name, type ->
         runCatching { chooserLauncher.launch(chooseAccountIntent(name, type)) }
     }
@@ -186,6 +195,23 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textSecondary,
                 )
+                if (state.taskCalendars.isNotEmpty()) {
+                    Spacer(Modifier.height(d.spaceSm))
+                    AppDivider()
+                    Spacer(Modifier.height(d.spaceSm))
+                    val chosen = state.taskCalendars.firstOrNull { it.id == state.taskCalendarId }
+                    SettingRow(
+                        label = stringResource(R.string.settings_task_sync),
+                        value = chosen?.let { CalendarFilter.accountLabel(it.accountName, state.prefs) }
+                            ?: stringResource(R.string.settings_task_sync_off),
+                        onClick = { pickingTaskCalendar = true },
+                    )
+                    Text(
+                        text = stringResource(R.string.settings_task_sync_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                    )
+                }
             }
         }
 
@@ -223,6 +249,15 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
             onDismiss = { renaming = null },
             onSave = { vm.rename(account.name, it); renaming = null },
             onRemove = { vm.removeAccount(account.name); renaming = null },
+        )
+    }
+
+    if (pickingTaskCalendar) {
+        TaskCalendarDialog(
+            calendars = state.taskCalendars,
+            prefs = state.prefs,
+            onDismiss = { pickingTaskCalendar = false },
+            onPick = { vm.setTaskCalendar(it); pickingTaskCalendar = false },
         )
     }
 
@@ -421,6 +456,75 @@ private fun AddAccountDialog(
         },
         confirmButton = {
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.settings_close), color = colors.textSecondary) }
+        },
+    )
+}
+
+@Composable
+private fun TaskCalendarDialog(
+    calendars: List<CalendarInfo>,
+    prefs: AccountPrefs,
+    onDismiss: () -> Unit,
+    onPick: (CalendarInfo?) -> Unit,
+) {
+    val d = AppThemeTokens.dimens
+    val colors = AppThemeTokens.colors
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.card,
+        title = { Text(stringResource(R.string.settings_task_sync_title), color = colors.textPrimary) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(
+                    text = stringResource(R.string.settings_task_sync_body),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.textSecondary,
+                )
+                Spacer(Modifier.height(d.spaceSm))
+                calendars.forEach { calendar ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onPick(calendar) }
+                            .padding(vertical = d.spaceSm),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(calendar.color.asCalendarColor(colors.textSecondary)),
+                        )
+                        Spacer(Modifier.width(d.spaceSm))
+                        Column {
+                            Text(
+                                text = calendar.displayName,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = colors.textPrimary,
+                            )
+                            Text(
+                                text = CalendarFilter.accountLabel(calendar.accountName, prefs),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textSecondary,
+                            )
+                            if (!calendar.isOwner) {
+                                Text(
+                                    text = stringResource(R.string.settings_task_sync_shared),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textSecondary,
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(d.spaceSm))
+                TextButton(onClick = { onPick(null) }) {
+                    Text(stringResource(R.string.settings_task_sync_dont), color = colors.greenText)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.settings_cancel), color = colors.textSecondary) }
         },
     )
 }

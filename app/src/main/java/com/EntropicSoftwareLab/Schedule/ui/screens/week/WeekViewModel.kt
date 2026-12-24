@@ -132,10 +132,9 @@ class WeekViewModel(
                 val zone = zoneProvider()
                 val end = weekStart.plusDays(WeekPaging.DAYS_PER_WEEK.toLong())
                 val events = repository.eventsInRange(weekStart, end, zone)
-                // byDate spreads a multi-day event onto every day it touches, which can reach past
-                // the week at either end; only this week's seven days belong to this entry.
-                val byDate = MonthChips.byDate(events, zone)
-                    .filterKeys { !it.isBefore(weekStart) && it.isBefore(end) }
+                // A multi-day event can reach past the week at either end; only this week's seven
+                // days belong to this entry, so byDate is limited to them.
+                val byDate = MonthChips.byDate(events, zone, weekStart, end)
                 // The calendar changed while this ran; a newer fetch for the same week owns the slot.
                 if (startedIn != generation) return@launch
                 _state.update {

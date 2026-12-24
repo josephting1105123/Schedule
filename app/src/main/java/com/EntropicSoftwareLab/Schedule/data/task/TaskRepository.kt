@@ -178,6 +178,9 @@ class TaskRepository(
         return Triple(tasks, prefs[Keys.SYNC_KNOWN] ?: emptySet(), prefs[Keys.SYNC_CALENDAR])
     }
 
+    /** Which calendar the last sync was with, or null if there is no sync history. */
+    suspend fun lastSyncCalendarId(): Long? = context.taskStore.data.first()[Keys.SYNC_CALENDAR]
+
     /**
      * Heals a damaged stored list before a sync: re-encodes what [TaskCodec.decode] can salvage
      * and forgets the sync history, in one edit. The sync that follows starts with nothing known,
