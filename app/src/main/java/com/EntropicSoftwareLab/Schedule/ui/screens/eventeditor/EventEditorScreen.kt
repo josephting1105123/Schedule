@@ -1,5 +1,6 @@
 package com.EntropicSoftwareLab.Schedule.ui.screens.eventeditor
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -212,7 +213,7 @@ fun EventEditorScreen(
                         FieldRow(
                             label = stringResource(R.string.editor_calendar),
                             value = calendarLabel(state.selectedCalendar, state.calendars, state.prefs),
-                            enabled = !state.readOnly && !state.editing,
+                            enabled = state.canChangeCalendar,
                         ) { showCalendarMenu = true }
                         CalendarPickerMenu(
                             expanded = showCalendarMenu,
@@ -223,6 +224,7 @@ fun EventEditorScreen(
                             onPick = { vm.setCalendar(it.id); showCalendarMenu = false },
                         )
                     }
+                    MoveHint(state)
 
                     FieldRow(
                         label = stringResource(R.string.editor_repeats),
@@ -279,9 +281,13 @@ fun EventEditorScreen(
             }
         }
 
-        state.error?.let { message ->
+        if (state.error != null || state.errorRes != null) {
             item {
-                Text(text = message, style = MaterialTheme.typography.bodyLarge, color = colors.error)
+                Text(
+                    text = state.errorRes?.let { stringResource(it) } ?: state.error.orEmpty(),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = colors.error,
+                )
             }
         }
 
@@ -361,10 +367,39 @@ fun EventEditorScreen(
     state.pendingWrite?.let { pending ->
         RecurrenceScopeDialog(
             deleting = pending == PendingWrite.Delete,
+            move = if (pending == PendingWrite.Save && state.isMove) state.moveScopes() else null,
+            noSingleReason = state.noSingleReason(pending),
             onDismiss = vm::dismissScopePrompt,
             onPick = vm::confirmScope,
         )
     }
+}
+
+/** What saving will do with another calendar picked, or why one can't be picked. */
+@Composable
+private fun MoveHint(state: EventEditorUiState) {
+    val details = state.details ?: return
+    val block = state.moveCheck?.block
+    val text = when {
+        state.isMove -> stringResource(
+            R.string.editor_move_hint,
+            calendarLabel(
+                state.calendars.firstOrNull { it.id == details.calendarId },
+                state.calendars,
+                state.prefs,
+            ),
+            calendarLabel(state.selectedCalendar, state.calendars, state.prefs),
+        )
+        // With nowhere to move to, the reason it can't be moved is noise.
+        block != null && state.calendars.any { it.id != details.calendarId } ->
+            stringResource(block.messageRes())
+        else -> return
+    }
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodySmall,
+        color = AppThemeTokens.colors.textSecondary,
+    )
 }
 
 /**
@@ -373,11 +408,13 @@ fun EventEditorScreen(
  * Shown only for a repeating event, and only once the user has already committed to the action — it
  * asks how far the change reaches, not whether to make it. Wording differs between saving and
  * cancelling because "All events" deleting a two-year standing meeting deserves to read as what it
- * is.
+ * is. A move offers what [MoveScopes] allows, and says why the rest is missing.
  */
 @Composable
 private fun RecurrenceScopeDialog(
     deleting: Boolean,
+    move: MoveScopes?,
+    @StringRes noSingleReason: Int?,
     onDismiss: () -> Unit,
     onPick: (RecurrenceScope) -> Unit,
 ) {
@@ -388,7 +425,11 @@ private fun RecurrenceScopeDialog(
             Column(Modifier.padding(d.spaceLg)) {
                 Text(
                     text = stringResource(
-                        if (deleting) R.string.editor_scope_cancel_title else R.string.editor_scope_save_title,
+                        when {
+                            deleting -> R.string.editor_scope_cancel_title
+                            move != null -> R.string.editor_scope_move_title
+                            else -> R.string.editor_scope_save_title
+                        },
                     ),
                     style = MaterialTheme.typography.titleMedium,
                     color = colors.textPrimary,
@@ -401,17 +442,30 @@ private fun RecurrenceScopeDialog(
                 )
                 Spacer(Modifier.height(d.spaceMd))
 
-                ScopeRow(stringResource(R.string.editor_scope_this), onClick = { onPick(RecurrenceScope.ThisEvent) })
-                ScopeRow(
-                    stringResource(R.string.editor_scope_following),
-                    onClick = { onPick(RecurrenceScope.ThisAndFollowing) },
-                )
-                ScopeRow(
-                    stringResource(
-                        if (deleting) R.string.editor_scope_all_series else R.string.editor_scope_all,
-                    ),
-                    onClick = { onPick(RecurrenceScope.AllEvents) },
-                )
+                if (if (move != null) move.thisEvent else noSingleReason == null) {
+                    ScopeRow(stringResource(R.string.editor_scope_this), onClick = { onPick(RecurrenceScope.ThisEvent) })
+                }
+                if (move == null) {
+                    ScopeRow(
+                        stringResource(R.string.editor_scope_following),
+                        onClick = { onPick(RecurrenceScope.ThisAndFollowing) },
+                    )
+                }
+                if (move == null || move.allEvents) {
+                    ScopeRow(
+                        stringResource(
+                            if (deleting) R.string.editor_scope_all_series else R.string.editor_scope_all,
+                        ),
+                        onClick = { onPick(RecurrenceScope.AllEvents) },
+                    )
+                }
+                (move?.reason ?: noSingleReason)?.let {
+                    Text(
+                        text = stringResource(it),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                    )
+                }
 
                 Spacer(Modifier.height(d.spaceSm))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {

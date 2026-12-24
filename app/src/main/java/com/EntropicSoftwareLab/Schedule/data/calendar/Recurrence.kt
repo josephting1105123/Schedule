@@ -93,7 +93,7 @@ fun RecurrenceRule.toRRule(start: LocalDateTime, zone: ZoneId, allDay: Boolean):
  * last second of the local day is converted through [zone], which is what keeps "until the 30th"
  * from cutting the 30th off for anyone east of UTC.
  */
-private fun untilValue(date: LocalDate, zone: ZoneId, allDay: Boolean): String =
+internal fun untilValue(date: LocalDate, zone: ZoneId, allDay: Boolean): String =
     if (allDay) {
         date.format(UNTIL_DATE)
     } else {
@@ -265,7 +265,7 @@ private val RecurrenceFreq.rfcName: String
         RecurrenceFreq.Yearly -> "YEARLY"
     }
 
-private fun byDayCode(day: DayOfWeek): String = when (day) {
+internal fun byDayCode(day: DayOfWeek): String = when (day) {
     DayOfWeek.MONDAY -> "MO"
     DayOfWeek.TUESDAY -> "TU"
     DayOfWeek.WEDNESDAY -> "WE"
@@ -278,9 +278,9 @@ private fun byDayCode(day: DayOfWeek): String = when (day) {
 private fun DayOfWeek.displayName(): String =
     name.lowercase(Locale.US).replaceFirstChar { it.uppercase() }
 
-private val UNTIL_DATE: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd", Locale.US)
-private val UNTIL_UTC: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'", Locale.US)
-private val UNTIL_LOCAL: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss", Locale.US)
+internal val UNTIL_DATE: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd", Locale.US)
+internal val UNTIL_UTC: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'", Locale.US)
+internal val UNTIL_LOCAL: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss", Locale.US)
 private val END_DATE: DateTimeFormatter = DateTimeFormatter.ofPattern("d MMM yyyy", Locale.US)
 
 /**

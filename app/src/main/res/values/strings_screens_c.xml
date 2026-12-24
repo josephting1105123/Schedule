@@ -44,6 +44,19 @@
     <string name="editor_starts">Starts</string>
     <string name="editor_ends">Ends</string>
     <string name="editor_calendar">Calendar</string>
+    <string name="editor_move_hint">Saving moves this event: it\'s deleted from %1$s and added to %2$s. Video call links and attachments don\'t move with it.</string>
+    <string name="editor_move_guests">This event has guests. Move it in Google Calendar so they keep their invite.</string>
+    <string name="editor_move_not_organizer">Someone else organised this event, so it can\'t be moved.</string>
+    <string name="editor_move_extra_dates">This event repeats on individually chosen dates, which a copy would lose, so it can\'t be moved.</string>
+    <string name="editor_move_series_changed">Some events in this series were changed on their own, so only this event can be moved.</string>
+    <string name="editor_move_stale">This event changed since you opened it. Close it and open it again.</string>
+    <string name="editor_move_failed">The calendar couldn\'t move this event.</string>
+    <string name="editor_scope_move_title">Move which events?</string>
+    <string name="editor_scope_move_only_this">Some events in this series were changed or cancelled on their own, so only this one can move.</string>
+    <string name="editor_move_timing_changed">The date, time or repeat was changed too, so only this event can move. To move all of them, change those back first.</string>
+    <string name="editor_scope_move_only_all">This series isn\'t synced, so moving one event could hide the others. Only all of them can move. If you just added it, open it again once it has synced.</string>
+    <string name="editor_move_unsynced">This event\'s series isn\'t synced and has events changed on their own, so moving it could lose some of them. If you just added it, open it again once it has synced.</string>
+    <string name="editor_move_unsynced_timing">This series isn\'t synced, so it can only move as a whole. Change the date, time and repeat back first, then save.</string>
     <string name="editor_repeats">Repeats</string>
     <string name="editor_location">Location</string>
     <string name="editor_notes">Notes</string>
@@ -61,6 +74,7 @@
     <string name="editor_scope_all_series">All events in the series</string>
     <string name="editor_scope_all">All events</string>
     <string name="editor_scope_back">Back</string>
+    <string name="editor_scope_unsynced_this">This series isn\'t synced, so changing one event could hide the others. If you just added it, open it again once it has synced.</string>
     <string name="editor_confirm_title">Cancel this event?</string>
     <string name="editor_untitled_event">Untitled event</string>
     <string name="editor_confirm_body">\"%1$s\" will be removed from your calendar and from every device it syncs to.</string>

@@ -1,8 +1,10 @@
 package com.EntropicSoftwareLab.Schedule.ui.screens.eventeditor
 
+import androidx.annotation.StringRes
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.EntropicSoftwareLab.Schedule.R
 import com.EntropicSoftwareLab.Schedule.data.accounts.AccountPrefs
 import com.EntropicSoftwareLab.Schedule.data.accounts.AccountPrefsRepository
 import com.EntropicSoftwareLab.Schedule.data.appearance.BrandColorAssignment
@@ -15,11 +17,17 @@ import com.EntropicSoftwareLab.Schedule.data.calendar.GoogleCalendarColors
 import com.EntropicSoftwareLab.Schedule.data.calendar.EventDetails
 import com.EntropicSoftwareLab.Schedule.data.calendar.EventEdit
 import com.EntropicSoftwareLab.Schedule.data.calendar.EventInstance
+import com.EntropicSoftwareLab.Schedule.data.calendar.EventWrite
 import com.EntropicSoftwareLab.Schedule.data.calendar.FreeBusy
+import com.EntropicSoftwareLab.Schedule.data.calendar.MoveBlock
+import com.EntropicSoftwareLab.Schedule.data.calendar.MoveCheck
+import com.EntropicSoftwareLab.Schedule.data.calendar.MoveResult
 import com.EntropicSoftwareLab.Schedule.data.calendar.NewEvent
 import com.EntropicSoftwareLab.Schedule.data.calendar.RecurrenceScope
 import com.EntropicSoftwareLab.Schedule.data.calendar.RepeatSelection
+import com.EntropicSoftwareLab.Schedule.data.calendar.editedRule
 import com.EntropicSoftwareLab.Schedule.data.calendar.parseRepeat
+import com.EntropicSoftwareLab.Schedule.data.calendar.timingUnchanged
 import com.EntropicSoftwareLab.Schedule.data.calendar.toRRule
 import com.EntropicSoftwareLab.Schedule.data.settings.SettingsRepository
 import com.EntropicSoftwareLab.Schedule.di.AppContainer
@@ -120,12 +128,18 @@ data class EventEditorUiState(
     /** Set once the write landed; the screen pops on it. */
     val finished: Boolean = false,
     val error: String? = null,
+    /** Like [error], for a message that lives in the string resources. */
+    @param:StringRes val errorRes: Int? = null,
     /** The row being edited, or null in create mode. */
     val details: EventDetails? = null,
     /** Non-null while the "this / this and following / all" sheet is up. */
     val pendingWrite: PendingWrite? = null,
     /** A holiday or birthday feed can be opened but not changed. */
     val readOnly: Boolean = false,
+    /** What stands in the way of a move; null until read, or when it couldn't be read. */
+    val moveCheck: MoveCheck? = null,
+    /** Set when Save is tapped: a move's timing differs, so the series can't move whole. */
+    val moveTimingChanged: Boolean = false,
 ) {
     val startDateTime: LocalDateTime
         get() = if (allDay) startDate.atStartOfDay() else LocalDateTime.of(startDate, startTime)
@@ -140,6 +154,16 @@ data class EventEditorUiState(
 
     val selectedCalendar: CalendarInfo?
         get() = calendars.firstOrNull { it.id == selectedCalendarId }
+
+    /** True when saving would move an existing event to another calendar. */
+    val isMove: Boolean
+        get() = details != null && selectedCalendarId != null &&
+            selectedCalendarId != details.calendarId
+
+    /** Free to choose for a new event; an existing one only once it is known to be movable. */
+    val canChangeCalendar: Boolean
+        get() = !readOnly && !saving &&
+            (!editing || (moveCheck != null && moveCheck.block == null))
 
     /** True when a write has to ask which occurrences it applies to. */
     val isRecurringSeries: Boolean get() = details?.isRecurring == true
@@ -266,11 +290,24 @@ class EventEditorViewModel(
             }
             loadColorOptions(_state.value.selectedCalendar)
             refreshConflicts()
+            if (details.isWritable) loadMoveCheck(details)
         } catch (e: SecurityException) {
             _state.update { it.copy(loading = false, error = "Calendar access was revoked.", readOnly = true) }
         } catch (e: Exception) {
             _state.update { it.copy(loading = false, error = e.message ?: "Couldn't open that event.") }
         }
+    }
+
+    /** A failed check only leaves the Calendar row disabled; the event is still editable. */
+    private suspend fun loadMoveCheck(details: EventDetails) {
+        val check = try {
+            repository.moveCheck(details)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        _state.update { it.copy(moveCheck = check) }
     }
 
     // --- field edits ------------------------------------------------------
@@ -374,7 +411,7 @@ class EventEditorViewModel(
         }
     }
 
-    fun dismissError() = _state.update { it.copy(error = null) }
+    fun dismissError() = _state.update { it.copy(error = null, errorRes = null) }
 
     // --- conflicts --------------------------------------------------------
 
@@ -465,6 +502,9 @@ class EventEditorViewModel(
                         automaticColor = automatic,
                     )
                 }
+            } catch (e: CancellationException) {
+                // Superseded by a newer check, whose result this one must not overwrite.
+                throw e
             } catch (e: Exception) {
                 // A failed lookup must not block saving; both checks are advisory.
                 _state.update { it.copy(conflicts = emptyList(), colorsUsedToday = emptySet()) }
@@ -482,7 +522,8 @@ class EventEditorViewModel(
         val current = _state.value
         if (!current.canSave) return
         if (current.editing && current.isRecurringSeries) {
-            _state.update { it.copy(pendingWrite = PendingWrite.Save) }
+            val zone = zoneProvider()
+            _state.update { it.askScope(zone) }
         } else {
             performSave(RecurrenceScope.AllEvents)
         }
@@ -514,22 +555,24 @@ class EventEditorViewModel(
     private fun performSave(scope: RecurrenceScope) {
         val current = _state.value
         val zone = zoneProvider()
-        _state.update { it.copy(saving = true, error = null) }
+        _state.update { it.copy(saving = true, error = null, errorRes = null) }
         viewModelScope.launch {
             try {
-                val ok = if (current.editing) {
+                if (current.isMove) {
+                    performMove(current, scope, zone)
+                    return@launch
+                }
+                val result = if (current.editing) {
                     val details = current.details
-                    if (details == null) false
+                    if (details == null) EventWrite.Rejected
                     else repository.updateEvent(details, current.toEventEdit(zone), scope, zone)
                 } else {
-                    current.toNewEvent(zone)?.let { draft ->
+                    val inserted = current.toNewEvent(zone)?.let { draft ->
                         repository.insertEvent(draft, zone) != null
                     } ?: false
+                    if (inserted) EventWrite.Done else EventWrite.Rejected
                 }
-                if (ok) _state.update { it.copy(saving = false, finished = true) }
-                else _state.update {
-                    it.copy(saving = false, error = "The calendar rejected the change.")
-                }
+                _state.update { it.afterWrite(result, "The calendar rejected the change.") }
             } catch (e: SecurityException) {
                 _state.update { it.copy(saving = false, error = "Calendar write access was revoked.") }
             } catch (e: Exception) {
@@ -538,16 +581,29 @@ class EventEditorViewModel(
         }
     }
 
+    private suspend fun performMove(
+        current: EventEditorUiState,
+        scope: RecurrenceScope,
+        zone: ZoneId,
+    ) {
+        val details = current.details ?: return
+        val targetId = current.selectedCalendarId ?: return
+        // The target's own palette, loaded now: the picker's may still be the old calendar's.
+        val options = current.calendars.firstOrNull { it.id == targetId }
+            ?.let { directory.colorsFor(it) }
+            .orEmpty()
+        val edit = current.copy(colorOptions = options).toMoveEdit(zone)
+        val result = repository.moveEvent(details, edit, targetId, scope, zone)
+        _state.update { it.afterMove(result) }
+    }
+
     private fun performDelete(scope: RecurrenceScope) {
         val details = _state.value.details ?: return
-        _state.update { it.copy(saving = true, error = null) }
+        _state.update { it.copy(saving = true, error = null, errorRes = null) }
         viewModelScope.launch {
             try {
-                val ok = repository.deleteEvent(details, scope, zoneProvider())
-                if (ok) _state.update { it.copy(saving = false, finished = true) }
-                else _state.update {
-                    it.copy(saving = false, error = "The calendar wouldn't remove that event.")
-                }
+                val result = repository.deleteEvent(details, scope, zoneProvider())
+                _state.update { it.afterWrite(result, "The calendar wouldn't remove that event.") }
             } catch (e: SecurityException) {
                 _state.update { it.copy(saving = false, error = "Calendar write access was revoked.") }
             } catch (e: Exception) {
@@ -628,13 +684,124 @@ internal fun EventEditorUiState.toEventEdit(zone: ZoneId): EventEdit = EventEdit
     allDay = allDay,
     description = notes.takeIf { it.isNotBlank() },
     location = location.takeIf { it.isNotBlank() },
-    rrule = rruleFor(zone),
+    // An existing event keeps its stored rule unless the repeat changed; see [editedRule].
+    rrule = if (details != null) editedRule(details, repeat, startDateTime, allDay, zone)
+    else rruleFor(zone),
     // Colour untouched: write back exactly what the event had. Otherwise a colour set in Google
     // Calendar that this app can't write (Cherry Blossom, Pumpkin …) would be swapped for its
     // nearest writable one by an edit to the title.
     eventColor = if (colorUnchanged()) details?.eventColor else selectedColor,
     eventColorKey = if (colorUnchanged()) details?.eventColorKey else nearestAccountColorKey(),
 )
+
+/**
+ * [toEventEdit] for a move to another calendar. A colour key belongs to one account, so it is always
+ * looked up again in [EventEditorUiState.colorOptions], which must be the target's palette.
+ */
+internal fun EventEditorUiState.toMoveEdit(zone: ZoneId): EventEdit {
+    val edit = toEventEdit(zone)
+    return edit.copy(
+        eventColor = selectedColor,
+        eventColorKey = nearestAccountColorKey(),
+    )
+}
+
+/** True when a move would change the start, all-day switch or repeat the event was opened with. */
+internal fun EventEditorUiState.moveTimingDiffers(zone: ZoneId): Boolean =
+    details?.let { !timingUnchanged(it, toMoveEdit(zone)) } ?: false
+
+/** What the scope dialog offers for a move, and the line saying why something is missing. */
+internal data class MoveScopes(
+    val thisEvent: Boolean,
+    val allEvents: Boolean,
+    @param:StringRes val reason: Int?,
+)
+
+internal fun EventEditorUiState.moveScopes(): MoveScopes {
+    val changed = moveCheck?.seriesHasChanges != false
+    return if (moveCheck?.seriesUnsynced != false) when {
+        changed -> MoveScopes(false, false, R.string.editor_move_unsynced)
+        moveTimingChanged -> MoveScopes(false, false, R.string.editor_move_unsynced_timing)
+        else -> MoveScopes(false, true, R.string.editor_scope_move_only_all)
+    } else when {
+        changed -> MoveScopes(true, false, R.string.editor_scope_move_only_this)
+        moveTimingChanged -> MoveScopes(true, false, R.string.editor_move_timing_changed)
+        else -> MoveScopes(true, true, null)
+    }
+}
+
+/** The editor once Save is tapped on a repeating event: the dialog, or why nothing can move. */
+internal fun EventEditorUiState.askScope(zone: ZoneId): EventEditorUiState {
+    val asked = copy(
+        moveTimingChanged = isMove && moveTimingDiffers(zone),
+        error = null,
+        errorRes = null,
+    )
+    val scopes = if (isMove) asked.moveScopes() else null
+    return if (scopes != null && !scopes.thisEvent && !scopes.allEvents) {
+        asked.copy(errorRes = scopes.reason)
+    } else {
+        asked.copy(pendingWrite = PendingWrite.Save)
+    }
+}
+
+/** The editor once a save or cancel has ended with [result]; [rejected] is what to say if refused. */
+internal fun EventEditorUiState.afterWrite(
+    result: EventWrite,
+    rejected: String,
+): EventEditorUiState = when (result) {
+    EventWrite.Done -> copy(saving = false, finished = true)
+    EventWrite.Rejected -> copy(saving = false, error = rejected)
+    EventWrite.Stale -> copy(saving = false, errorRes = R.string.editor_move_stale)
+    EventWrite.Unsynced -> copy(
+        saving = false,
+        errorRes = R.string.editor_scope_unsynced_this,
+        // So the next dialog doesn't offer "This event" again.
+        moveCheck = moveCheck?.copy(seriesUnsynced = true),
+    )
+}
+
+/** Why the scope dialog leaves out "This event" for a save or cancel that isn't a move, or null. */
+@StringRes
+internal fun EventEditorUiState.noSingleReason(pending: PendingWrite): Int? =
+    if (moveCheck?.seriesUnsynced == true && !(pending == PendingWrite.Save && isMove)) {
+        R.string.editor_scope_unsynced_this
+    } else {
+        null
+    }
+
+/** The editor once a move has ended with [result]. */
+internal fun EventEditorUiState.afterMove(result: MoveResult): EventEditorUiState {
+    val failure = when (result) {
+        MoveResult.Moved -> null
+        is MoveResult.Blocked -> result.block.messageRes()
+        MoveResult.SeriesChanged -> R.string.editor_move_series_changed
+        MoveResult.TimingChanged -> R.string.editor_move_timing_changed
+        MoveResult.SeriesUnsynced -> R.string.editor_scope_move_only_all
+        MoveResult.Stale -> R.string.editor_move_stale
+        MoveResult.Failed -> R.string.editor_move_failed
+    }
+    return copy(
+        saving = false,
+        finished = failure == null,
+        errorRes = failure,
+        // So the next dialog doesn't offer "All events" again.
+        moveCheck = when (result) {
+            MoveResult.SeriesChanged -> moveCheck?.copy(seriesHasChanges = true)
+            MoveResult.SeriesUnsynced -> moveCheck?.copy(seriesUnsynced = true)
+            else -> moveCheck
+        },
+    )
+}
+
+/** Why the event can't be moved, as the user is told it. */
+@StringRes
+internal fun MoveBlock.messageRes(): Int = when (this) {
+    MoveBlock.Guests -> R.string.editor_move_guests
+    MoveBlock.NotOrganizer -> R.string.editor_move_not_organizer
+    MoveBlock.ExtraDates -> R.string.editor_move_extra_dates
+    MoveBlock.Unsynced -> R.string.editor_move_unsynced
+}
 
 /** True when editing and the colour is still the one the event was opened with. */
 internal fun EventEditorUiState.colorUnchanged(): Boolean =

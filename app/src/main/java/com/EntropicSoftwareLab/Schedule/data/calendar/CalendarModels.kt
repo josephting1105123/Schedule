@@ -199,6 +199,18 @@ enum class RecurrenceScope {
     AllEvents,
 }
 
+/** How a scoped save or cancel ended. */
+enum class EventWrite {
+    Done,
+    Rejected,
+
+    /** The series changed elsewhere after the editor read it; nothing was written. */
+    Stale,
+
+    /** "This event" on a series with no _sync_id: Android would hide the other occurrences. */
+    Unsynced,
+}
+
 /**
  * An event read back in full, for editing.
  *
@@ -243,6 +255,9 @@ data class EventDetails(
     val timeZone: String?,
     /** True when the row can be written to — a holiday or birthday feed can't be. */
     val isWritable: Boolean,
+    /** The row's raw DTEND and DURATION, so an end changed elsewhere counts as a change. */
+    val dtEnd: Long? = null,
+    val duration: String? = null,
 ) {
     val isRecurring: Boolean get() = !rrule.isNullOrBlank()
 }

@@ -1,14 +1,17 @@
 package com.EntropicSoftwareLab.Schedule.data.calendar
 
 import android.accounts.Account
+import android.content.ContentProviderOperation
 import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.ContentValues
+import android.content.OperationApplicationException
 import android.database.ContentObserver
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.RemoteException
 import android.provider.CalendarContract
 import android.util.Log
 import com.EntropicSoftwareLab.Schedule.data.accounts.AccountPrefs
@@ -37,6 +40,7 @@ import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.ZoneOffset
 import java.util.TimeZone
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Reads and writes the device's synced calendars through [CalendarContract]. Anything added here
@@ -503,10 +507,13 @@ class CalendarRepository(
             CalendarContract.Instances.EVENT_COLOR_KEY,
             CalendarContract.Instances.EVENT_COLOR,
         )
+        // a cancelled exception can still be expanded into Instances when its series has no sync id; a null status is an ordinary event and must stay.
         fun query(projection: Array<String>) = resolver.query(
             uri,
             projection,
-            "${CalendarContract.Instances.VISIBLE} = 1",
+            "${CalendarContract.Instances.VISIBLE} = 1 AND " +
+                "(${CalendarContract.Instances.STATUS} IS NULL OR " +
+                "${CalendarContract.Instances.STATUS} != ${CalendarContract.Events.STATUS_CANCELED})",
             null,
             "${CalendarContract.Instances.BEGIN} ASC",
         )
@@ -647,6 +654,8 @@ class CalendarRepository(
             CalendarContract.Events.EVENT_TIMEZONE,
             CalendarContract.Events.CALENDAR_ACCESS_LEVEL,
             CalendarContract.Events.EVENT_COLOR_KEY,
+            CalendarContract.Events.DTEND,
+            CalendarContract.Events.DURATION,
         )
         resolver.query(uri, projection, null, null, null)?.use { c ->
             if (!c.moveToFirst()) return@use null
@@ -673,6 +682,8 @@ class CalendarRepository(
                 eventColorKey = c.getString(10)?.takeIf { it.isNotBlank() },
                 timeZone = c.getString(8),
                 isWritable = c.getInt(9) >= CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR,
+                dtEnd = if (c.isNull(11)) null else c.getLong(11),
+                duration = c.getString(12),
             )
         }
     }
@@ -697,30 +708,44 @@ class CalendarRepository(
         edit: EventEdit,
         scope: RecurrenceScope,
         zone: ZoneId,
-    ): Boolean = withContext(io) {
-        if (!details.isWritable) return@withContext false
+    ): EventWrite = withContext(io) {
+        if (!details.isWritable) return@withContext EventWrite.Rejected
         val effective = if (details.isRecurring) scope else RecurrenceScope.AllEvents
+        if (effective == RecurrenceScope.ThisEvent) {
+            singleRefusal(details.eventId)?.let { return@withContext it }
+        } else if (changedElsewhere(details, zone)) {
+            return@withContext EventWrite.Stale
+        }
         val ok = when (effective) {
             RecurrenceScope.AllEvents -> updateWholeSeries(details, edit, zone)
             RecurrenceScope.ThisEvent -> insertException(details, edit, zone)
             RecurrenceScope.ThisAndFollowing -> splitSeries(details, edit, zone)
         }
         if (ok) onWrite(false)
-        ok
+        if (ok) EventWrite.Done else EventWrite.Rejected
     }
 
+    /**
+     * Why a "this event" write can't go ahead, or null. On a series with no _sync_id an exception
+     * hides the other occurrences.
+     */
+    private fun singleRefusal(eventId: Long): EventWrite? {
+        val row = seriesRow(eventId) ?: return EventWrite.Rejected
+        return if (row.syncId == null) EventWrite.Unsynced else null
+    }
+
+    /** Whether a series' rule or start no longer match what the editor read. */
+    private fun changedElsewhere(details: EventDetails, zone: ZoneId): Boolean =
+        details.isRecurring && seriesRow(details.eventId)
+            ?.let { changedSinceRead(details, it.rrule, it.dtStart, zone) } == true
+
     private fun updateWholeSeries(details: EventDetails, edit: EventEdit, zone: ZoneId): Boolean {
-        // Applying the edit as a shift is what keeps "all events" from meaning "move the series to
-        // the day I happened to open". The delta is measured on the occurrence the user edited and
-        // applied to the series anchor.
-        val shifted = if (details.isRecurring && !edit.rrule.isNullOrBlank()) {
-            val delta = java.time.Duration.between(details.instanceStart, edit.start)
-            val length = java.time.Duration.between(edit.start, edit.end)
-            val newStart = details.seriesStart.plus(delta)
-            edit.copy(start = newStart, end = newStart.plus(length))
-        } else {
-            edit
+        // The rule and start written here come from the editor's copy, which must still be current.
+        if (details.isRecurring) {
+            val row = seriesRow(details.eventId) ?: return false
+            if (changedSinceRead(details, row.rrule, row.dtStart, zone)) return false
         }
+        val shifted = wholeSeriesEdit(details, edit, zone)
         val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, details.eventId)
         return resolver.update(
             uri,
@@ -795,6 +820,8 @@ class CalendarRepository(
     }
 
     private fun splitSeries(details: EventDetails, edit: EventEdit, zone: ZoneId): Boolean {
+        val row = seriesRow(details.eventId) ?: return false
+        if (changedSinceRead(details, row.rrule, row.dtStart, zone)) return false
         val rrule = details.rrule ?: return updateWholeSeries(details, edit, zone)
         // Cut at the opened occurrence, or at the start of the edited day when that is earlier: the
         // tail begins at the edited start, so cutting only at the opened occurrence would leave any
@@ -818,13 +845,31 @@ class CalendarRepository(
         // Count the tail's remaining occurrences before the cap is written: the provider re-expands
         // Instances during the cap update, so counting afterwards returns 0 and drops the COUNT,
         // which would make the tail repeat forever.
-        val tailRule = edit.rrule?.let { tailRRule(it, details, cut, zone) ?: return false }
-
-        // Cap first. If the tail insert then fails the user sees a shortened series rather than a
-        // duplicated one, which is the recoverable direction — they can undo by editing the end date.
-        val parentUri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, details.eventId)
-        val parentValues = ContentValues().apply { put(CalendarContract.Events.RRULE, capped) }
-        if (resolver.update(parentUri, parentValues, null, null) <= 0) return false
+        val tailRule = edit.rrule?.let { rule ->
+            val counted = tailRRule(rule, details, row, cut, zone) ?: return false
+            // The tail's start stands in for the first occurrence it replaces, which is earlier than
+            // the opened one when the edited day is. The weekday and end move by that difference.
+            val replaced = if (cut == details.instanceStart) {
+                details.instanceStart
+            } else {
+                val first = originalStarts(
+                    details,
+                    row,
+                    cutMillis(cut, zone, details.allDay),
+                    details.instanceStartMillis,
+                )?.firstOrNull() ?: return false
+                if (details.allDay) utcMidnightToLocalDate(first).atStartOfDay()
+                else java.time.Instant.ofEpochMilli(first).atZone(zone).toLocalDateTime()
+            }
+            ruleWithShiftedUntil(
+                reanchoredRule(counted, details, replaced, edit.start, edit.allDay, zone),
+                details,
+                replaced,
+                edit.start,
+                edit.allDay,
+                zone,
+            )
+        }
 
         // The tail continues the same series, so it keeps the original's timezone rather than
         // adopting whichever one the user happens to be standing in when they split it.
@@ -833,7 +878,127 @@ class CalendarRepository(
             zone,
             details.timeZone.takeUnless { details.allDay },
         ).apply { put(CalendarContract.Events.CALENDAR_ID, details.calendarId) }
-        return resolver.insert(CalendarContract.Events.CONTENT_URI, tailValues) != null
+
+        // The cap and the tail go in one batch, which the provider runs as one transaction. The cap
+        // removes the old later occurrences, so a tail insert failing on its own would lose every
+        // later event.
+        val ops = capOps(details, row, capped, cutMillis(cut, zone, details.allDay)) ?: return false
+        return applied(
+            ops + ContentProviderOperation.newInsert(CalendarContract.Events.CONTENT_URI)
+                .withValues(tailValues)
+                .build(),
+        )
+    }
+
+    /** The parts of a row that a scoped write has to know about. */
+    private class SeriesRow(
+        val syncId: String?,
+        val calendarId: Long,
+        val originalId: String?,
+        val originalSyncId: String?,
+        val dtStart: Long,
+        val rrule: String?,
+        val timeZone: String?,
+        val allDay: Boolean,
+        val rdate: String?,
+    ) {
+        val isException: Boolean get() = originalId != null || originalSyncId != null
+    }
+
+    /** Null when the row can't be read, is missing or is waiting to be deleted. */
+    private fun seriesRow(eventId: Long): SeriesRow? {
+        val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId)
+        val projection = arrayOf(
+            CalendarContract.Events.DELETED,
+            CalendarContract.Events._SYNC_ID,
+            CalendarContract.Events.CALENDAR_ID,
+            CalendarContract.Events.ORIGINAL_ID,
+            CalendarContract.Events.ORIGINAL_SYNC_ID,
+            CalendarContract.Events.DTSTART,
+            CalendarContract.Events.EVENT_TIMEZONE,
+            CalendarContract.Events.ALL_DAY,
+            CalendarContract.Events.RRULE,
+            CalendarContract.Events.RDATE,
+        )
+        return resolver.query(uri, projection, null, null, null)?.use { c ->
+            if (!c.moveToFirst() || c.getInt(0) == 1) return@use null
+            fun textOrNull(column: Int): String? = c.getString(column)?.takeIf { it.isNotBlank() }
+            SeriesRow(
+                syncId = textOrNull(1),
+                calendarId = c.getLong(2),
+                originalId = textOrNull(3),
+                originalSyncId = textOrNull(4),
+                dtStart = c.getLong(5),
+                rrule = textOrNull(8),
+                timeZone = textOrNull(6),
+                allDay = c.getInt(7) == 1,
+                rdate = textOrNull(9),
+            )
+        }
+    }
+
+    /**
+     * The operations that end the series at [capped], or null when its exceptions can't be read.
+     *
+     * DTSTART goes along with RRULE although it is unchanged: the provider only re-expands
+     * Instances when an update carries it, so RRULE alone leaves the old later occurrences.
+     */
+    private fun capOps(
+        details: EventDetails,
+        row: SeriesRow,
+        capped: String,
+        cutMillis: Long,
+    ): List<ContentProviderOperation>? {
+        val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, details.eventId)
+        val ops = ArrayList<ContentProviderOperation>()
+        ops += ContentProviderOperation.newAssertQuery(uri)
+            .withSelection(
+                "${CalendarContract.Events.DELETED} = 0 AND ${CalendarContract.Events.DTSTART} = ? " +
+                    "AND ${CalendarContract.Events.RRULE} = ?",
+                arrayOf(row.dtStart.toString(), row.rrule.orEmpty()),
+            )
+            .withExpectedCount(1)
+            .build()
+        val values = ContentValues().apply {
+            put(CalendarContract.Events.RRULE, capped)
+            put(CalendarContract.Events.DTSTART, row.dtStart)
+            put(CalendarContract.Events.ALL_DAY, if (row.allDay) 1 else 0)
+            row.timeZone?.let { put(CalendarContract.Events.EVENT_TIMEZONE, it) }
+        }
+        ops += ContentProviderOperation.newUpdate(uri)
+            .withValues(values)
+            .withExpectedCount(1)
+            .build()
+        // Exceptions are rows of their own, which the cap leaves and re-expansion adds back. Those
+        // that never reached the server would stay beside the tail; the sync cleans up the rest.
+        val (selection, args) = exceptionsOf(details.eventId, row.syncId, row.calendarId)
+        val cursor = resolver.query(
+            CalendarContract.Events.CONTENT_URI,
+            arrayOf(CalendarContract.Events._ID),
+            "$selection AND ${CalendarContract.Events.ORIGINAL_INSTANCE_TIME} >= ? AND " +
+                "${CalendarContract.Events._SYNC_ID} IS NULL",
+            (args + cutMillis.toString()).toTypedArray(),
+            null,
+        ) ?: return null
+        cursor.use { c ->
+            while (c.moveToNext()) {
+                ops += ContentProviderOperation.newDelete(
+                    ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, c.getLong(0)),
+                ).build()
+            }
+        }
+        return ops
+    }
+
+    /** Runs [ops] as one batch; false when the provider refused it and nothing was written. */
+    private fun applied(ops: List<ContentProviderOperation>): Boolean = try {
+        resolver.applyBatch(CalendarContract.AUTHORITY, ArrayList(ops)).size == ops.size
+    } catch (e: OperationApplicationException) {
+        Log.w("CalendarRepository", "Series change was not applied", e)
+        false
+    } catch (e: RemoteException) {
+        Log.w("CalendarRepository", "Series change was not applied", e)
+        false
     }
 
     /**
@@ -842,18 +1007,30 @@ class CalendarRepository(
      *
      * A COUNT can't simply be carried over — `COUNT=10` split at the fourth occurrence would give
      * the tail ten more, not the seven that remain. The provider already knows how to expand the
-     * rule, so the remaining occurrences are counted off the Instances table rather than reimplemented
-     * here. An UNTIL needs no adjustment: it is an absolute date and still means the same day.
+     * rule, so the remaining occurrences are read off it (see [originalStarts]) rather than
+     * reimplemented here. An UNTIL needs no adjustment: it is an absolute date and still means the same day.
      */
     private fun tailRRule(
         rrule: String,
         details: EventDetails,
+        row: SeriesRow,
         from: LocalDateTime,
         zone: ZoneId,
     ): String? {
         if (!rrule.contains("COUNT=", ignoreCase = true)) return rrule
         if (!carriesSeriesCount(rrule, details.rrule)) return rrule
-        val remaining = countRemainingInstances(details, from, zone) ?: return null
+        val cut = cutMillis(from, zone, details.allDay)
+        // A COUNT rule is finite by definition, so a wide window is enough to see all of it.
+        val found = originalStarts(
+            details,
+            row,
+            cut,
+            cutMillis(from.plusYears(50), zone, details.allDay),
+        )?.size ?: return null
+        val kept = seriesInstances(details.eventId, row.dtStart, cut - 1)?.size ?: return null
+        // RDATE dates are drawn but aren't part of COUNT.
+        val total = if (row.rdate == null) splitRRuleCount(rrule)?.first?.toIntOrNull() else null
+        val remaining = remainingCount(total, kept, found)
         val withoutCount = rrule.split(';')
             .filter { !it.trim().startsWith("COUNT=", ignoreCase = true) && it.isNotBlank() }
         return if (remaining <= 0) withoutCount.joinToString(";")
@@ -861,30 +1038,53 @@ class CalendarRepository(
     }
 
     /**
-     * How many occurrences of [details]' series start at or after [from], the split point,
-     * or null when the provider query fails.
+     * The original start of every occurrence of [details]' series from [fromMillis] to [toMillis]
+     * inclusive, or null when a provider query fails. An occurrence changed or cancelled on its own
+     * is not an Instance of the series row, so the exception rows are read as well.
      */
-    private fun countRemainingInstances(details: EventDetails, from: LocalDateTime, zone: ZoneId): Int? {
-        val fromMillis = from.atZone(zone).toInstant().toEpochMilli()
-        // A COUNT rule is finite by definition, so a wide window is enough to see all of it.
-        val toMillis = from.plusYears(50).atZone(zone).toInstant().toEpochMilli()
+    private fun originalStarts(
+        details: EventDetails,
+        row: SeriesRow,
+        fromMillis: Long,
+        toMillis: Long,
+    ): List<Long>? {
+        val starts = seriesInstances(details.eventId, fromMillis, toMillis)?.toMutableList()
+            ?: return null
+        val range = arrayOf(fromMillis.toString(), toMillis.toString())
+        val (selection, args) = exceptionsOf(details.eventId, row.syncId, row.calendarId)
+        val exceptions = resolver.query(
+            CalendarContract.Events.CONTENT_URI,
+            arrayOf(CalendarContract.Events.ORIGINAL_INSTANCE_TIME),
+            "$selection AND ${CalendarContract.Events.ORIGINAL_INSTANCE_TIME} >= ? AND " +
+                "${CalendarContract.Events.ORIGINAL_INSTANCE_TIME} <= ?",
+            (args + range).toTypedArray(),
+            null,
+        ) ?: return null
+        exceptions.use { c -> while (c.moveToNext()) starts += c.getLong(0) }
+        return starts.distinct().sorted()
+    }
+
+    /**
+     * The starts of the series row's own Instances from [fromMillis] to [toMillis] inclusive, or
+     * null when the query fails.
+     */
+    private fun seriesInstances(eventId: Long, fromMillis: Long, toMillis: Long): List<Long>? {
         val builder = CalendarContract.Instances.CONTENT_URI.buildUpon()
         ContentUris.appendId(builder, fromMillis)
         ContentUris.appendId(builder, toMillis)
-        // The window also returns an occurrence that began before the cut but overlaps it; BEGIN
-        // keeps only those that start at or after it. An all-day row's BEGIN is UTC midnight.
-        val beginBound = if (details.allDay) {
-            localDateToUtcMidnight(from.toLocalDate())
-        } else {
-            fromMillis
-        }
-        return resolver.query(
+        val starts = ArrayList<Long>()
+        // The window also returns an occurrence that began before it but overlaps it; the BEGIN
+        // bounds keep only those that start inside.
+        val instances = resolver.query(
             builder.build(),
-            arrayOf(CalendarContract.Instances._ID),
-            "${CalendarContract.Instances.EVENT_ID} = ? AND ${CalendarContract.Instances.BEGIN} >= ?",
-            arrayOf(details.eventId.toString(), beginBound.toString()),
+            arrayOf(CalendarContract.Instances.BEGIN),
+            "${CalendarContract.Instances.EVENT_ID} = ? AND " +
+                "${CalendarContract.Instances.BEGIN} >= ? AND ${CalendarContract.Instances.BEGIN} <= ?",
+            arrayOf(eventId.toString(), fromMillis.toString(), toMillis.toString()),
             null,
-        )?.use { it.count }
+        ) ?: return null
+        instances.use { c -> while (c.moveToNext()) starts += c.getLong(0) }
+        return starts.distinct()
     }
 
     /**
@@ -898,9 +1098,15 @@ class CalendarRepository(
         details: EventDetails,
         scope: RecurrenceScope,
         zone: ZoneId,
-    ): Boolean = withContext(io) {
-        if (!details.isWritable) return@withContext false
+    ): EventWrite = withContext(io) {
+        if (!details.isWritable) return@withContext EventWrite.Rejected
         val effective = if (details.isRecurring) scope else RecurrenceScope.AllEvents
+        if (effective == RecurrenceScope.ThisEvent) {
+            singleRefusal(details.eventId)?.let { return@withContext it }
+        }
+        if (effective == RecurrenceScope.ThisAndFollowing && changedElsewhere(details, zone)) {
+            return@withContext EventWrite.Stale
+        }
         // True when a provider row was removed, as opposed to a cancelled-occurrence insert or an
         // UNTIL cap, which leave a DIRTY row behind.
         var rowDeleted = false
@@ -910,7 +1116,18 @@ class CalendarRepository(
                     CalendarContract.Events.CONTENT_URI,
                     details.eventId,
                 )
-                (resolver.delete(uri, null, null) > 0).also { rowDeleted = it }
+                val row = seriesRow(details.eventId)
+                when {
+                    row == null -> false
+                    // Deleting an exception row can bring the unedited occurrence back.
+                    row.isException -> {
+                        val values = ContentValues().apply {
+                            put(CalendarContract.Events.STATUS, CalendarContract.Events.STATUS_CANCELED)
+                        }
+                        resolver.update(uri, values, null, null) > 0
+                    }
+                    else -> (resolver.delete(uri, null, null) > 0).also { rowDeleted = it }
+                }
             }
 
             RecurrenceScope.ThisEvent -> {
@@ -939,20 +1156,342 @@ class CalendarRepository(
                     CalendarContract.Events.CONTENT_URI,
                     details.eventId,
                 )
-                if (capped == null) {
+                val row = seriesRow(details.eventId)
+                if (row == null || changedSinceRead(details, row.rrule, row.dtStart, zone)) {
+                    false
+                } else if (capped == null) {
                     // Cancelling from the first occurrence onward is cancelling the series. An UNTIL
                     // earlier than DTSTART would instead leave a row that renders nowhere but exists.
                     (resolver.delete(uri, null, null) > 0).also { rowDeleted = it }
                 } else {
-                    val values = ContentValues().apply {
-                        put(CalendarContract.Events.RRULE, capped)
-                    }
-                    resolver.update(uri, values, null, null) > 0
+                    val cut = cutMillis(details.instanceStart, zone, details.allDay)
+                    val ops = capOps(details, row, capped, cut)
+                    ops != null && applied(ops)
                 }
             }
         }
         if (ok) onWrite(rowDeleted)
-        ok
+        if (ok) EventWrite.Done else EventWrite.Rejected
+    }
+
+    // ---- moving an event to another calendar -----------------------------
+
+    /** The parts of a row a move needs beyond [EventDetails]. */
+    private class MoveSource(
+        val isOrganizer: Int?,
+        val ownEmails: Set<String>,
+        val attendeeEmails: List<String?>,
+        /** (METHOD, MINUTES) of each reminder. */
+        val reminders: List<Pair<Int, Int>>,
+        val availability: Int?,
+        val accessLevel: Int?,
+        val status: Int?,
+        val calendarId: Long,
+        val originalId: String?,
+        val originalSyncId: String?,
+        val syncId: String?,
+        /** True when the row carries RDATE, EXDATE or EXRULE. */
+        val hasExtraDates: Boolean,
+        val rrule: String?,
+        val rdate: String?,
+    ) {
+        val isException: Boolean get() = originalId != null || originalSyncId != null
+        val block: MoveBlock? get() = moveBlock(isOrganizer, attendeeEmails, ownEmails, rrule, rdate)
+    }
+
+    /**
+     * Null when the row is missing or waiting to be deleted. Throws when any part can't be read: a
+     * failed Attendees query must never pass for "no guests".
+     */
+    private fun moveSource(eventId: Long): MoveSource? {
+        val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId)
+        val projection = arrayOf(
+            CalendarContract.Events.DELETED,
+            CalendarContract.Events.IS_ORGANIZER,
+            CalendarContract.Events.OWNER_ACCOUNT,
+            CalendarContract.Events.ACCOUNT_NAME,
+            CalendarContract.Events.AVAILABILITY,
+            CalendarContract.Events.ACCESS_LEVEL,
+            CalendarContract.Events.STATUS,
+            CalendarContract.Events.CALENDAR_ID,
+            CalendarContract.Events.ORIGINAL_ID,
+            CalendarContract.Events.ORIGINAL_SYNC_ID,
+            CalendarContract.Events._SYNC_ID,
+            CalendarContract.Events.RDATE,
+            CalendarContract.Events.EXDATE,
+            CalendarContract.Events.EXRULE,
+            CalendarContract.Events.RRULE,
+        )
+        val attendeeEmails = checkNotNull(
+            resolver.query(
+                CalendarContract.Attendees.CONTENT_URI,
+                arrayOf(CalendarContract.Attendees.ATTENDEE_EMAIL),
+                "${CalendarContract.Attendees.EVENT_ID} = ?",
+                arrayOf(eventId.toString()),
+                null,
+            ),
+        ).use { c ->
+            buildList { while (c.moveToNext()) add(c.getString(0)) }
+        }
+        val reminders = checkNotNull(
+            resolver.query(
+                CalendarContract.Reminders.CONTENT_URI,
+                arrayOf(CalendarContract.Reminders.METHOD, CalendarContract.Reminders.MINUTES),
+                "${CalendarContract.Reminders.EVENT_ID} = ?",
+                arrayOf(eventId.toString()),
+                null,
+            ),
+        ).use { c ->
+            buildList { while (c.moveToNext()) add(c.getInt(0) to c.getInt(1)) }
+        }
+        return checkNotNull(resolver.query(uri, projection, null, null, null)).use { c ->
+            if (!c.moveToFirst() || c.getInt(0) == 1) return@use null
+            fun intOrNull(column: Int): Int? = if (c.isNull(column)) null else c.getInt(column)
+            fun textOrNull(column: Int): String? = c.getString(column)?.takeIf { it.isNotBlank() }
+            MoveSource(
+                isOrganizer = intOrNull(1),
+                ownEmails = setOfNotNull(textOrNull(2), textOrNull(3)),
+                attendeeEmails = attendeeEmails,
+                reminders = reminders,
+                availability = intOrNull(4),
+                accessLevel = intOrNull(5),
+                status = intOrNull(6),
+                calendarId = c.getLong(7),
+                originalId = textOrNull(8),
+                originalSyncId = textOrNull(9),
+                syncId = textOrNull(10),
+                hasExtraDates = textOrNull(11) != null || textOrNull(12) != null ||
+                    textOrNull(13) != null,
+                rrule = textOrNull(14),
+                rdate = textOrNull(11),
+            )
+        }
+    }
+
+    /**
+     * The WHERE clause and arguments matching the exception rows of the series [eventId]. A synced
+     * exception may name its series only by sync id, which is unique within one calendar.
+     */
+    private fun exceptionsOf(
+        eventId: Long,
+        syncId: String?,
+        calendarId: Long,
+    ): Pair<String, List<String>> {
+        val byId = "${CalendarContract.Events.ORIGINAL_ID} = ?"
+        if (syncId == null) return byId to listOf(eventId.toString())
+        return "($byId OR (${CalendarContract.Events.ORIGINAL_SYNC_ID} = ? AND " +
+            "${CalendarContract.Events.CALENDAR_ID} = ?))" to
+            listOf(eventId.toString(), syncId, calendarId.toString())
+    }
+
+    /**
+     * Whether any occurrence of the series was changed or cancelled on its own, which a copy of the
+     * series row would lose. True when it can't be read.
+     */
+    private fun seriesHasChanges(eventId: Long, source: MoveSource): Boolean {
+        if (source.hasExtraDates) return true
+        val (selection, args) = exceptionsOf(eventId, source.syncId, source.calendarId)
+        return resolver.query(
+            CalendarContract.Events.CONTENT_URI,
+            arrayOf(CalendarContract.Events._ID),
+            selection,
+            args.toTypedArray(),
+            null,
+        )?.use { it.count > 0 } ?: true
+    }
+
+    private fun unsyncedBlock(details: EventDetails, source: MoveSource, changed: Boolean): MoveBlock? =
+        unsyncedBlock(
+            source.isException,
+            source.originalSyncId,
+            details.isRecurring,
+            source.syncId,
+            changed,
+        )
+
+    /** Whether the occurrence in [details] already has a row of its own. Throws when unreadable. */
+    private fun hasException(details: EventDetails, source: MoveSource): Boolean {
+        val (selection, args) = exceptionsOf(details.eventId, source.syncId, source.calendarId)
+        return checkNotNull(
+            resolver.query(
+                CalendarContract.Events.CONTENT_URI,
+                arrayOf(CalendarContract.Events._ID),
+                "$selection AND ${CalendarContract.Events.ORIGINAL_INSTANCE_TIME} = ? AND " +
+                    "${CalendarContract.Events.DELETED} = 0",
+                (args + originalInstanceTime(details).toString()).toTypedArray(),
+                null,
+            ),
+        ).use { it.count > 0 }
+    }
+
+    /** What stands in the way of moving [details], or null when that can't be read. */
+    suspend fun moveCheck(details: EventDetails): MoveCheck? = withContext(io) {
+        try {
+            moveSource(details.eventId)?.let {
+                val changed = seriesHasChanges(details.eventId, it)
+                MoveCheck(
+                    block = it.block ?: unsyncedBlock(details, it, changed),
+                    seriesHasChanges = changed,
+                    seriesUnsynced = details.isRecurring && it.syncId == null,
+                )
+            }
+        } catch (e: SecurityException) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: RuntimeException) {
+            Log.w("CalendarRepository", "Couldn't check whether the event can move", e)
+            null
+        }
+    }
+
+    /**
+     * Writes [edit] as a new event in [targetCalendarId] and removes the original, in one provider
+     * batch: CalendarProvider2 runs a batch in one transaction, so both halves land or neither
+     * does. Never split this into separate copy and delete calls.
+     *
+     * [RecurrenceScope.ThisEvent] moves the opened occurrence as a one-off and cancels it in the
+     * series. [RecurrenceScope.AllEvents] moves the series, and is refused when any occurrence was
+     * changed on its own. [RecurrenceScope.ThisAndFollowing] is not supported.
+     * [RecurrenceScope.ThisEvent] is also refused for a series with no sync id, because the
+     * exception it writes would hide the series' other occurrences.
+     */
+    suspend fun moveEvent(
+        details: EventDetails,
+        edit: EventEdit,
+        targetCalendarId: Long,
+        scope: RecurrenceScope,
+        zone: ZoneId,
+    ): MoveResult {
+        // True when the original row is deleted outright rather than marked cancelled.
+        var rowDeleted = false
+        val result = withContext(io) {
+            try {
+                if (!details.isWritable || targetCalendarId == details.calendarId ||
+                    listWritableCalendars().none { it.id == targetCalendarId }
+                ) {
+                    return@withContext MoveResult.Failed
+                }
+                val effective = if (details.isRecurring) scope else RecurrenceScope.AllEvents
+                if (effective == RecurrenceScope.ThisAndFollowing) {
+                    return@withContext MoveResult.Failed
+                }
+                val thisEvent = effective == RecurrenceScope.ThisEvent
+
+                // Changed or deleted elsewhere since the editor read it.
+                val fresh = eventDetails(
+                    details.eventId,
+                    details.instanceStartMillis,
+                    details.instanceStartMillis,
+                    zone,
+                )
+                if (fresh == null || fresh.copy(instanceEnd = details.instanceEnd) != details) {
+                    return@withContext MoveResult.Stale
+                }
+                val source = moveSource(details.eventId) ?: return@withContext MoveResult.Stale
+                if (thisEvent && hasException(details, source)) {
+                    return@withContext MoveResult.Stale
+                }
+
+                source.block?.let { return@withContext MoveResult.Blocked(it) }
+                val changed = details.isRecurring && seriesHasChanges(details.eventId, source)
+                unsyncedBlock(details, source, changed)
+                    ?.let { return@withContext MoveResult.Blocked(it) }
+                if (thisEvent && source.syncId == null) {
+                    return@withContext MoveResult.SeriesUnsynced
+                }
+                if (!thisEvent && changed) return@withContext MoveResult.SeriesChanged
+                if (!thisEvent && details.isRecurring && !timingUnchanged(details, edit)) {
+                    return@withContext MoveResult.TimingChanged
+                }
+
+                val copyEdit =
+                    if (thisEvent) edit.copy(rrule = null)
+                    else wholeSeriesEdit(details, edit, zone)
+                val copy = eventValues(
+                    copyEdit,
+                    zone,
+                    moveTimeZone(details),
+                ).apply {
+                    put(CalendarContract.Events.CALENDAR_ID, targetCalendarId)
+                    source.availability?.let { put(CalendarContract.Events.AVAILABILITY, it) }
+                    source.accessLevel?.let { put(CalendarContract.Events.ACCESS_LEVEL, it) }
+                    source.status
+                        ?.takeIf { it != CalendarContract.Events.STATUS_CANCELED }
+                        ?.let { put(CalendarContract.Events.STATUS, it) }
+                }
+
+                val original = ContentUris.withAppendedId(
+                    CalendarContract.Events.CONTENT_URI,
+                    details.eventId,
+                )
+                val ops = ArrayList<ContentProviderOperation>()
+                ops += ContentProviderOperation.newAssertQuery(original)
+                    .withSelection("${CalendarContract.Events.DELETED} = 0", null)
+                    .withExpectedCount(1)
+                    .build()
+                val copyIndex = ops.size
+                ops += ContentProviderOperation.newInsert(CalendarContract.Events.CONTENT_URI)
+                    .withValues(copy)
+                    .build()
+                source.reminders.forEach { (method, minutes) ->
+                    ops += ContentProviderOperation.newInsert(CalendarContract.Reminders.CONTENT_URI)
+                        .withValue(CalendarContract.Reminders.METHOD, method)
+                        .withValue(CalendarContract.Reminders.MINUTES, minutes)
+                        .withValueBackReference(CalendarContract.Reminders.EVENT_ID, copyIndex)
+                        .build()
+                }
+                ops += when {
+                    thisEvent -> ContentProviderOperation.newInsert(
+                        Uri.withAppendedPath(
+                            CalendarContract.Events.CONTENT_EXCEPTION_URI,
+                            details.eventId.toString(),
+                        ),
+                    )
+                        .withValue(
+                            CalendarContract.Events.ORIGINAL_INSTANCE_TIME,
+                            originalInstanceTime(details),
+                        )
+                        .withValue(
+                            CalendarContract.Events.STATUS,
+                            CalendarContract.Events.STATUS_CANCELED,
+                        )
+                        .build()
+                    // Deleting an exception row that hasn't synced brings the unedited occurrence
+                    // back, so it is cancelled instead.
+                    source.isException -> ContentProviderOperation.newUpdate(original)
+                        .withValue(
+                            CalendarContract.Events.STATUS,
+                            CalendarContract.Events.STATUS_CANCELED,
+                        )
+                        .withExpectedCount(1)
+                        .build()
+                    else -> ContentProviderOperation.newDelete(original)
+                        .withExpectedCount(1)
+                        .build()
+                }
+
+                val results = resolver.applyBatch(CalendarContract.AUTHORITY, ops)
+                if (results.size != ops.size) return@withContext MoveResult.Failed
+                rowDeleted = !thisEvent && !source.isException
+                MoveResult.Moved
+            } catch (e: SecurityException) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: OperationApplicationException) {
+                Log.w("CalendarRepository", "Move was not applied", e)
+                MoveResult.Failed
+            } catch (e: RemoteException) {
+                Log.w("CalendarRepository", "Move was not applied", e)
+                MoveResult.Failed
+            } catch (e: RuntimeException) {
+                Log.w("CalendarRepository", "Move was not applied", e)
+                MoveResult.Failed
+            }
+        }
+        if (result == MoveResult.Moved) onWrite(rowDeleted)
+        return result
     }
 
     /**
@@ -1379,6 +1918,22 @@ class CalendarRepository(
 
 /** Convenience for callers holding a [LocalDateTime] pair rather than millis. */
 fun LocalDateTime.toEpochMillis(zone: ZoneId): Long = atZone(zone).toInstant().toEpochMilli()
+
+/**
+ * The instant a series is cut at, in the terms the provider stores occurrence starts: UTC midnight
+ * of the date for an all-day series, else the local time in [zone].
+ */
+internal fun cutMillis(cut: LocalDateTime, zone: ZoneId, allDay: Boolean): Long =
+    if (allDay) localDateToUtcMidnight(cut.toLocalDate()) else cut.toEpochMillis(zone)
+
+/**
+ * How many occurrences the tail of a COUNT series has left. [found] can include an exception filed
+ * under a time the series no longer has, so it can't exceed [total] less the [kept] ones still drawn
+ * before the cut. That is never too low: a changed or cancelled occurrence only makes [kept] smaller.
+ * A null [total] means there is no such limit.
+ */
+internal fun remainingCount(total: Int?, kept: Int, found: Int): Int =
+    if (total == null) found else minOf(found, maxOf(1, total - kept))
 
 /**
  * True when the edited rule's COUNT is the series' own, carried over unchanged, so the tail must
