@@ -204,6 +204,22 @@ class SeriesExDatesTest {
     }
 
     @Test
+    fun `a removed first date stays out when a later occurrence is saved`() {
+        val saved = at9.plusWeeks(2).withHour(11)
+
+        val result = tailExDates(
+            listOf(at(at9)),
+            details(),
+            at9.withHour(11),
+            false,
+            kl,
+            saved = saved,
+        )
+
+        assertEquals("20260720T030000Z", result)
+    }
+
+    @Test
     fun `an all-day series gives dates`() {
         val midnight = LocalDate.of(2026, 7, 20).atStartOfDay()
 

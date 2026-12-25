@@ -50,9 +50,9 @@ private fun exDateInstant(text: String, zone: ZoneId): Long {
 }
 
 /**
- * Why a "this and following" save that rewrites the whole series must be refused, or null. [later]
- * is what reading the later dates reported; a save that leaves the timing alone undoes nothing
- * there, so it goes through regardless.
+ * Why a save that rewrites the whole series must be refused, or null. [later] is what reading the
+ * removed and changed dates reported; a save that leaves the timing alone undoes nothing there, so
+ * it goes through regardless.
  */
 internal fun wholeSeriesRefusal(
     later: EventWrite?,
@@ -108,12 +108,12 @@ private fun pattern(rrule: String?, startDay: DayOfWeek, device: ZoneId): Any? {
 }
 
 /**
- * The tail's EXDATE for the [cancelled] original starts of the old series, or null when there is
- * nothing to exclude.
+ * The EXDATE for the [cancelled] original starts of the old series, on the tail of a split or a
+ * rewritten row, or null when there is nothing to exclude.
  *
- * Each keeps its date and takes the time of the tail's [start], which is device-local; [details]
- * holds the old all-day form and [allDay] the new one. One that lands on the tail's own start is
- * dropped, or the occurrence just saved would not show.
+ * Each keeps its date and takes the time of the new series' [start], which is device-local;
+ * [details] holds the old all-day form and [allDay] the new one. One that lands on [saved], the
+ * occurrence being saved, is dropped, or it would not show.
  */
 internal fun tailExDates(
     cancelled: List<Long>,
@@ -121,6 +121,7 @@ internal fun tailExDates(
     start: LocalDateTime,
     allDay: Boolean,
     device: ZoneId,
+    saved: LocalDateTime = start,
 ): String? {
     val zone = ruleZone(details, device)
     // A series turning all-day becomes the dates the phone showed, not the event zone's.
@@ -129,8 +130,8 @@ internal fun tailExDates(
 
     fun utcText(moment: Instant) = moment.atZone(ZoneOffset.UTC).format(UNTIL_UTC)
     val own =
-        if (allDay) start.toLocalDate().format(UNTIL_DATE)
-        else utcText(start.atZone(device).toInstant())
+        if (allDay) saved.toLocalDate().format(UNTIL_DATE)
+        else utcText(saved.atZone(device).toInstant())
 
     return cancelled.map { original ->
         val date =

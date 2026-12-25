@@ -694,7 +694,8 @@ class CalendarRepository(
      * The three scopes are three different provider operations, not one operation with a flag:
      *  - [RecurrenceScope.AllEvents] updates the row in place. The series keeps its own start date;
      *    the edit is applied as a *shift*, so moving a Tuesday occurrence an hour later moves every
-     *    occurrence an hour later rather than collapsing the series onto one date.
+     *    occurrence an hour later rather than collapsing the series onto one date. On a repeating
+     *    event it is refused when it would undo a date removed or changed on its own.
      *  - [RecurrenceScope.ThisEvent] inserts an exception through [CalendarContract.Events.CONTENT_EXCEPTION_URI].
      *    An exception is a standalone event, so it must carry no RRULE of its own.
      *  - [RecurrenceScope.ThisAndFollowing] caps the original series just before [splitPoint] (this
@@ -717,7 +718,12 @@ class CalendarRepository(
             return@withContext EventWrite.Stale
         }
         val result = when (effective) {
-            RecurrenceScope.AllEvents -> written(updateWholeSeries(details, edit, zone))
+            RecurrenceScope.AllEvents -> if (details.isRecurring) {
+                seriesRow(details.eventId)?.let { rewriteSeries(details, details, it, edit, zone) }
+                    ?: EventWrite.Rejected
+            } else {
+                written(updateWholeSeries(details, edit, zone))
+            }
             RecurrenceScope.ThisEvent -> written(insertException(details, edit, zone))
             RecurrenceScope.ThisAndFollowing -> splitSeries(details, edit, zone)
         }
@@ -741,7 +747,10 @@ class CalendarRepository(
         details.isRecurring && seriesRow(details.eventId)
             ?.let { changedSinceRead(details, it.rrule, it.dtStart, zone) } == true
 
-    /** [cancelled] are removed starts to carry over to a series whose time is changing. */
+    /**
+     * [cancelled] are removed starts to carry over to a series whose time is changing. The edit's
+     * own start is the occurrence being saved, so it is never one of them.
+     */
     private fun updateWholeSeries(
         details: EventDetails,
         edit: EventEdit,
@@ -759,7 +768,14 @@ class CalendarRepository(
         if (cancelled.isNotEmpty() && shifted.rrule != null) {
             values.put(
                 CalendarContract.Events.EXDATE,
-                tailExDates(cancelled, details, shifted.start, shifted.allDay, zone),
+                tailExDates(
+                    cancelled,
+                    details,
+                    shifted.start,
+                    shifted.allDay,
+                    zone,
+                    saved = edit.start,
+                ),
             )
         }
         return resolver.update(uri, values, null, null) > 0
@@ -843,7 +859,16 @@ class CalendarRepository(
             seriesStart = details.seriesStart,
             zone = zone,
             allDay = details.allDay,
-        ) ?: return rewriteFromFirst(details, row, edit, zone)
+        ) ?: return rewriteSeries(
+            details,
+            // Nothing is kept behind the cut, so the series becomes the edited one starting at
+            // edit.start. Measuring the shift from a later opened occurrence would move it earlier
+            // than the user asked.
+            details.copy(instanceStart = details.seriesStart),
+            row,
+            edit,
+            zone,
+        )
 
         // The tail is a new row without the guest list or organiser.
         splitRefusal(details.eventId)?.let { return it }
@@ -915,24 +940,27 @@ class CalendarRepository(
         )
     }
 
-    /** "This and following" with nothing kept behind the cut: the whole row is rewritten. */
-    private fun rewriteFromFirst(
+    /**
+     * Rewrites a repeating event's row: "All events", or "this and following" with nothing kept
+     * behind the cut. The checks are made against the opened occurrence in [details]; the shift is
+     * measured from [shiftFrom].
+     */
+    private fun rewriteSeries(
         details: EventDetails,
+        shiftFrom: EventDetails,
         row: SeriesRow,
         edit: EventEdit,
         zone: ZoneId,
     ): EventWrite {
         val (refused, cancelled) = laterDates(details, row, row.dtStart)
         val timingChanged = !timingUnchanged(details, edit)
-        // Judged from the opened occurrence, not from the copy moved to the series start below.
+        // Judged from the opened occurrence, not from where the shift is measured.
         val moves = edit.rrule?.let { movesPattern(details, it, edit.start, edit.allDay, zone) }
         wholeSeriesRefusal(refused, cancelled.isNotEmpty(), timingChanged, moves == true)
             ?.let { return it }
         return written(
             updateWholeSeries(
-                // The series becomes the edited one starting at edit.start. Measuring the shift from
-                // a later opened occurrence would move it earlier than the user asked.
-                details.copy(instanceStart = details.seriesStart),
+                shiftFrom,
                 edit,
                 zone,
                 if (timingChanged) cancelled else emptyList(),
@@ -942,7 +970,7 @@ class CalendarRepository(
 
     /**
      * The original starts from [cutMillis] on that are cancelled, by an exception row or the row's
-     * own EXDATE. The first value is instead why the split must be refused: a date changed on its
+     * own EXDATE. The first value is instead why the write must be refused: a date changed on its
      * own, or something that couldn't be read.
      */
     private fun laterDates(
