@@ -392,6 +392,16 @@ class EventEditorMoveTest {
     }
 
     @Test
+    fun `a split refused for guests says why`() {
+        val after = editing().copy(saving = true).afterWrite(EventWrite.Guests, "Rejected")
+
+        assertFalse(after.finished)
+        assertFalse(after.saving)
+        assertNull(after.error)
+        assertEquals(R.string.editor_scope_guests, after.errorRes)
+    }
+
+    @Test
     fun `an unsynced series has no this event, except where a move decides`() {
         val unsynced = cutSeries().synced(changed = false, unsynced = true)
         val own = unsynced.copy(selectedCalendarId = 10L)

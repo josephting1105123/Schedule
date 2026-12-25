@@ -75,6 +75,7 @@
     <string name="editor_scope_all">All events</string>
     <string name="editor_scope_back">Back</string>
     <string name="editor_scope_unsynced_this">This series isn\'t synced, so changing one event could hide the others. If you just added it, open it again once it has synced.</string>
+    <string name="editor_scope_guests">This event has guests or another organiser, so changing this and following events would drop them. Change this event or all events instead.</string>
     <string name="editor_confirm_title">Cancel this event?</string>
     <string name="editor_untitled_event">Untitled event</string>
     <string name="editor_confirm_body">\"%1$s\" will be removed from your calendar and from every device it syncs to.</string>

@@ -716,14 +716,16 @@ class CalendarRepository(
         } else if (changedElsewhere(details, zone)) {
             return@withContext EventWrite.Stale
         }
-        val ok = when (effective) {
-            RecurrenceScope.AllEvents -> updateWholeSeries(details, edit, zone)
-            RecurrenceScope.ThisEvent -> insertException(details, edit, zone)
+        val result = when (effective) {
+            RecurrenceScope.AllEvents -> written(updateWholeSeries(details, edit, zone))
+            RecurrenceScope.ThisEvent -> written(insertException(details, edit, zone))
             RecurrenceScope.ThisAndFollowing -> splitSeries(details, edit, zone)
         }
-        if (ok) onWrite(false)
-        if (ok) EventWrite.Done else EventWrite.Rejected
+        if (result == EventWrite.Done) onWrite(false)
+        result
     }
+
+    private fun written(ok: Boolean): EventWrite = if (ok) EventWrite.Done else EventWrite.Rejected
 
     /**
      * Why a "this event" write can't go ahead, or null. On a series with no _sync_id an exception
@@ -819,10 +821,10 @@ class CalendarRepository(
         return true
     }
 
-    private fun splitSeries(details: EventDetails, edit: EventEdit, zone: ZoneId): Boolean {
-        val row = seriesRow(details.eventId) ?: return false
-        if (changedSinceRead(details, row.rrule, row.dtStart, zone)) return false
-        val rrule = details.rrule ?: return updateWholeSeries(details, edit, zone)
+    private fun splitSeries(details: EventDetails, edit: EventEdit, zone: ZoneId): EventWrite {
+        val row = seriesRow(details.eventId) ?: return EventWrite.Rejected
+        if (changedSinceRead(details, row.rrule, row.dtStart, zone)) return EventWrite.Rejected
+        val rrule = details.rrule ?: return written(updateWholeSeries(details, edit, zone))
         // Cut at the opened occurrence, or at the start of the edited day when that is earlier: the
         // tail begins at the edited start, so cutting only at the opened occurrence would leave any
         // occurrences between an earlier edited start and it in both series.
@@ -833,20 +835,25 @@ class CalendarRepository(
             seriesStart = details.seriesStart,
             zone = zone,
             allDay = details.allDay,
-        ) ?: return updateWholeSeries(
-            // Nothing is kept behind the cut, so the whole series becomes the edited one starting at
-            // edit.start. Measuring the shift from a later opened occurrence would move the series
-            // earlier than the user asked.
-            details.copy(instanceStart = details.seriesStart),
-            edit,
-            zone,
+        ) ?: return written(
+            updateWholeSeries(
+                // Nothing is kept behind the cut, so the whole series becomes the edited one starting
+                // at edit.start. Measuring the shift from a later opened occurrence would move the
+                // series earlier than the user asked.
+                details.copy(instanceStart = details.seriesStart),
+                edit,
+                zone,
+            ),
         )
+
+        // The tail is a new row without the guest list or organiser.
+        splitRefusal(details.eventId)?.let { return it }
 
         // Count the tail's remaining occurrences before the cap is written: the provider re-expands
         // Instances during the cap update, so counting afterwards returns 0 and drops the COUNT,
         // which would make the tail repeat forever.
         val tailRule = edit.rrule?.let { rule ->
-            val counted = tailRRule(rule, details, row, cut, zone) ?: return false
+            val counted = tailRRule(rule, details, row, cut, zone) ?: return EventWrite.Rejected
             // The tail's start stands in for the first occurrence it replaces, which is earlier than
             // the opened one when the edited day is. The weekday and end move by that difference.
             val replaced = if (cut == details.instanceStart) {
@@ -857,7 +864,7 @@ class CalendarRepository(
                     row,
                     cutMillis(cut, zone, details.allDay),
                     details.instanceStartMillis,
-                )?.firstOrNull() ?: return false
+                )?.firstOrNull() ?: return EventWrite.Rejected
                 if (details.allDay) utcMidnightToLocalDate(first).atStartOfDay()
                 else java.time.Instant.ofEpochMilli(first).atZone(zone).toLocalDateTime()
             }
@@ -877,19 +884,67 @@ class CalendarRepository(
             edit.copy(rrule = tailRule),
             zone,
             details.timeZone.takeUnless { details.allDay },
-        ).apply { put(CalendarContract.Events.CALENDAR_ID, details.calendarId) }
+        ).apply {
+            put(CalendarContract.Events.CALENDAR_ID, details.calendarId)
+            row.availability?.let { put(CalendarContract.Events.AVAILABILITY, it) }
+            row.accessLevel?.let { put(CalendarContract.Events.ACCESS_LEVEL, it) }
+            row.status?.takeIf { it != CalendarContract.Events.STATUS_CANCELED }
+                ?.let { put(CalendarContract.Events.STATUS, it) }
+        }
 
         // The cap and the tail go in one batch, which the provider runs as one transaction. The cap
         // removes the old later occurrences, so a tail insert failing on its own would lose every
         // later event.
-        val reminders = remindersOf(details.eventId) ?: return false
-        val ops = capOps(details, row, capped, cutMillis(cut, zone, details.allDay)) ?: return false
-        return applied(
-            ops + ContentProviderOperation.newInsert(CalendarContract.Events.CONTENT_URI)
-                .withValues(tailValues)
-                .build() + reminderInserts(reminders, ops.size),
+        val reminders = remindersOf(details.eventId) ?: return EventWrite.Rejected
+        val ops = capOps(details, row, capped, cutMillis(cut, zone, details.allDay))
+            ?: return EventWrite.Rejected
+        return written(
+            applied(
+                ops + ContentProviderOperation.newInsert(CalendarContract.Events.CONTENT_URI)
+                    .withValues(tailValues)
+                    .build() + reminderInserts(reminders, ops.size),
+            ),
         )
     }
+
+    /**
+     * Why "this and following" can't split [eventId], or null. A failed query or a missing row is
+     * [EventWrite.Rejected], never "no guests".
+     */
+    private fun splitRefusal(eventId: Long): EventWrite? {
+        val attendeeEmails = attendeeEmails(eventId) ?: return EventWrite.Rejected
+        val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId)
+        val projection = arrayOf(
+            CalendarContract.Events.IS_ORGANIZER,
+            CalendarContract.Events.OWNER_ACCOUNT,
+            CalendarContract.Events.ACCOUNT_NAME,
+        )
+        val cursor = resolver.query(uri, projection, null, null, null) ?: return EventWrite.Rejected
+        return cursor.use { c ->
+            if (!c.moveToFirst()) return@use EventWrite.Rejected
+            val block = moveBlock(
+                isOrganizer = if (c.isNull(0)) null else c.getInt(0),
+                attendeeEmails = attendeeEmails,
+                ownEmails = setOfNotNull(
+                    c.getString(1)?.takeIf { it.isNotBlank() },
+                    c.getString(2)?.takeIf { it.isNotBlank() },
+                ),
+            )
+            if (block != null) EventWrite.Guests else null
+        }
+    }
+
+    /** The guest addresses on [eventId], or null when they can't be read. */
+    private fun attendeeEmails(eventId: Long): List<String?>? =
+        resolver.query(
+            CalendarContract.Attendees.CONTENT_URI,
+            arrayOf(CalendarContract.Attendees.ATTENDEE_EMAIL),
+            "${CalendarContract.Attendees.EVENT_ID} = ?",
+            arrayOf(eventId.toString()),
+            null,
+        )?.use { c ->
+            buildList { while (c.moveToNext()) add(c.getString(0)) }
+        }
 
     /** The parts of a row that a scoped write has to know about. */
     private class SeriesRow(
@@ -902,6 +957,9 @@ class CalendarRepository(
         val timeZone: String?,
         val allDay: Boolean,
         val rdate: String?,
+        val availability: Int?,
+        val accessLevel: Int?,
+        val status: Int?,
     ) {
         val isException: Boolean get() = originalId != null || originalSyncId != null
     }
@@ -920,9 +978,13 @@ class CalendarRepository(
             CalendarContract.Events.ALL_DAY,
             CalendarContract.Events.RRULE,
             CalendarContract.Events.RDATE,
+            CalendarContract.Events.AVAILABILITY,
+            CalendarContract.Events.ACCESS_LEVEL,
+            CalendarContract.Events.STATUS,
         )
         return resolver.query(uri, projection, null, null, null)?.use { c ->
             if (!c.moveToFirst() || c.getInt(0) == 1) return@use null
+            fun intOrNull(column: Int): Int? = if (c.isNull(column)) null else c.getInt(column)
             fun textOrNull(column: Int): String? = c.getString(column)?.takeIf { it.isNotBlank() }
             SeriesRow(
                 syncId = textOrNull(1),
@@ -934,6 +996,9 @@ class CalendarRepository(
                 timeZone = textOrNull(6),
                 allDay = c.getInt(7) == 1,
                 rdate = textOrNull(9),
+                availability = intOrNull(10),
+                accessLevel = intOrNull(11),
+                status = intOrNull(12),
             )
         }
     }
@@ -1246,17 +1311,7 @@ class CalendarRepository(
             CalendarContract.Events.EXRULE,
             CalendarContract.Events.RRULE,
         )
-        val attendeeEmails = checkNotNull(
-            resolver.query(
-                CalendarContract.Attendees.CONTENT_URI,
-                arrayOf(CalendarContract.Attendees.ATTENDEE_EMAIL),
-                "${CalendarContract.Attendees.EVENT_ID} = ?",
-                arrayOf(eventId.toString()),
-                null,
-            ),
-        ).use { c ->
-            buildList { while (c.moveToNext()) add(c.getString(0)) }
-        }
+        val attendeeEmails = checkNotNull(attendeeEmails(eventId))
         val reminders = checkNotNull(remindersOf(eventId))
         return checkNotNull(resolver.query(uri, projection, null, null, null)).use { c ->
             if (!c.moveToFirst() || c.getInt(0) == 1) return@use null

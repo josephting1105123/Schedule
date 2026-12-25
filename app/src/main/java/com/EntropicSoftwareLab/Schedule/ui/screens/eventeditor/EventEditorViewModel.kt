@@ -759,6 +759,7 @@ internal fun EventEditorUiState.afterWrite(
         // So the next dialog doesn't offer "This event" again.
         moveCheck = moveCheck?.copy(seriesUnsynced = true),
     )
+    EventWrite.Guests -> copy(saving = false, errorRes = R.string.editor_scope_guests)
 }
 
 /** Why the scope dialog leaves out "This event" for a save or cancel that isn't a move, or null. */

@@ -209,6 +209,9 @@ enum class EventWrite {
 
     /** "This event" on a series with no _sync_id: Android would hide the other occurrences. */
     Unsynced,
+
+    /** "This and following" with other guests or another organiser; nothing was written. */
+    Guests,
 }
 
 /**
