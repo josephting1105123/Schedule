@@ -212,6 +212,12 @@ enum class EventWrite {
 
     /** "This and following" with other guests or another organiser; nothing was written. */
     Guests,
+
+    /** "This and following" with a later date changed on its own; nothing was written. */
+    EditedLater,
+
+    /** "This and following" moving the day or repeat past a cancelled date; nothing was written. */
+    CancelledLater,
 }
 
 /**

@@ -6,6 +6,7 @@ The newest version is at the top.
 
 - "This and following" keeps the event's reminders on the later events.
 - "This and following" also keeps free/busy, private and tentative settings. Events with guests or another organiser are refused, so nobody is dropped.
+- "This and following" keeps later cancelled dates cancelled. Changing the day or repeat over them, or splitting across a later date that was changed on its own, is refused.
 - You can move an existing event to another calendar. Events with guests can't be moved, and Meet links and attachments stay behind.
 - "This and following" no longer leaves the old later events behind as duplicates.
 - Saving a repeating event keeps its repeat rule when you didn't change the time, date or repeat, so removed dates stay removed.

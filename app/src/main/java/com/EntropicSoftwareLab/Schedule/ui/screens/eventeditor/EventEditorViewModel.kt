@@ -760,6 +760,9 @@ internal fun EventEditorUiState.afterWrite(
         moveCheck = moveCheck?.copy(seriesUnsynced = true),
     )
     EventWrite.Guests -> copy(saving = false, errorRes = R.string.editor_scope_guests)
+    EventWrite.EditedLater -> copy(saving = false, errorRes = R.string.editor_scope_edited_later)
+    EventWrite.CancelledLater ->
+        copy(saving = false, errorRes = R.string.editor_scope_cancelled_later)
 }
 
 /** Why the scope dialog leaves out "This event" for a save or cancel that isn't a move, or null. */

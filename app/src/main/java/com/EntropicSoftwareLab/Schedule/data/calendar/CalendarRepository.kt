@@ -741,7 +741,13 @@ class CalendarRepository(
         details.isRecurring && seriesRow(details.eventId)
             ?.let { changedSinceRead(details, it.rrule, it.dtStart, zone) } == true
 
-    private fun updateWholeSeries(details: EventDetails, edit: EventEdit, zone: ZoneId): Boolean {
+    /** [cancelled] are removed starts to carry over to a series whose time is changing. */
+    private fun updateWholeSeries(
+        details: EventDetails,
+        edit: EventEdit,
+        zone: ZoneId,
+        cancelled: List<Long> = emptyList(),
+    ): Boolean {
         // The rule and start written here come from the editor's copy, which must still be current.
         if (details.isRecurring) {
             val row = seriesRow(details.eventId) ?: return false
@@ -749,12 +755,14 @@ class CalendarRepository(
         }
         val shifted = wholeSeriesEdit(details, edit, zone)
         val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, details.eventId)
-        return resolver.update(
-            uri,
-            eventValues(shifted, zone, details.timeZone.takeUnless { details.allDay }),
-            null,
-            null,
-        ) > 0
+        val values = eventValues(shifted, zone, details.timeZone.takeUnless { details.allDay })
+        if (cancelled.isNotEmpty() && shifted.rrule != null) {
+            values.put(
+                CalendarContract.Events.EXDATE,
+                tailExDates(cancelled, details, shifted.start, shifted.allDay, zone),
+            )
+        }
+        return resolver.update(uri, values, null, null) > 0
     }
 
     private fun insertException(details: EventDetails, edit: EventEdit, zone: ZoneId): Boolean {
@@ -835,39 +843,36 @@ class CalendarRepository(
             seriesStart = details.seriesStart,
             zone = zone,
             allDay = details.allDay,
-        ) ?: return written(
-            updateWholeSeries(
-                // Nothing is kept behind the cut, so the whole series becomes the edited one starting
-                // at edit.start. Measuring the shift from a later opened occurrence would move the
-                // series earlier than the user asked.
-                details.copy(instanceStart = details.seriesStart),
-                edit,
-                zone,
-            ),
-        )
+        ) ?: return rewriteFromFirst(details, row, edit, zone)
 
         // The tail is a new row without the guest list or organiser.
         splitRefusal(details.eventId)?.let { return it }
 
+        // Read before anything is written: a later date changed on its own refuses the split, and
+        // the cancelled ones have to stay out of the tail.
+        val cutAt = cutMillis(cut, zone, details.allDay)
+        val (refused, cancelled) = laterDates(details, row, cutAt)
+        if (refused != null) return refused
+        // Removed dates keep their date in the tail, which only works while its pattern does too.
+        val moves = edit.rrule?.let { movesPattern(details, it, edit.start, edit.allDay, zone) }
+        if (cancelled.isNotEmpty() && moves == true) return EventWrite.CancelledLater
+
+        // The tail's start stands in for the first occurrence it replaces, which is earlier than the
+        // opened one when the edited day is. The weekday and end move by that difference. Only a
+        // repeating tail needs it.
+        val replaced = if (edit.rrule == null || cut == details.instanceStart) {
+            details.instanceStart
+        } else {
+            val first = originalStarts(details, row, cutAt, details.instanceStartMillis)
+                ?.firstOrNull() ?: return EventWrite.Rejected
+            if (details.allDay) utcMidnightToLocalDate(first).atStartOfDay()
+            else java.time.Instant.ofEpochMilli(first).atZone(zone).toLocalDateTime()
+        }
         // Count the tail's remaining occurrences before the cap is written: the provider re-expands
         // Instances during the cap update, so counting afterwards returns 0 and drops the COUNT,
         // which would make the tail repeat forever.
         val tailRule = edit.rrule?.let { rule ->
             val counted = tailRRule(rule, details, row, cut, zone) ?: return EventWrite.Rejected
-            // The tail's start stands in for the first occurrence it replaces, which is earlier than
-            // the opened one when the edited day is. The weekday and end move by that difference.
-            val replaced = if (cut == details.instanceStart) {
-                details.instanceStart
-            } else {
-                val first = originalStarts(
-                    details,
-                    row,
-                    cutMillis(cut, zone, details.allDay),
-                    details.instanceStartMillis,
-                )?.firstOrNull() ?: return EventWrite.Rejected
-                if (details.allDay) utcMidnightToLocalDate(first).atStartOfDay()
-                else java.time.Instant.ofEpochMilli(first).atZone(zone).toLocalDateTime()
-            }
             ruleWithShiftedUntil(
                 reanchoredRule(counted, details, replaced, edit.start, edit.allDay, zone),
                 details,
@@ -890,14 +895,17 @@ class CalendarRepository(
             row.accessLevel?.let { put(CalendarContract.Events.ACCESS_LEVEL, it) }
             row.status?.takeIf { it != CalendarContract.Events.STATUS_CANCELED }
                 ?.let { put(CalendarContract.Events.STATUS, it) }
+            // EXDATE, not cancelled exceptions: the tail is unsynced, and an exception on it would
+            // hide its other occurrences.
+            tailRule?.let { tailExDates(cancelled, details, edit.start, edit.allDay, zone) }
+                ?.let { put(CalendarContract.Events.EXDATE, it) }
         }
 
         // The cap and the tail go in one batch, which the provider runs as one transaction. The cap
         // removes the old later occurrences, so a tail insert failing on its own would lose every
         // later event.
         val reminders = remindersOf(details.eventId) ?: return EventWrite.Rejected
-        val ops = capOps(details, row, capped, cutMillis(cut, zone, details.allDay))
-            ?: return EventWrite.Rejected
+        val ops = capOps(details, row, capped, cutAt) ?: return EventWrite.Rejected
         return written(
             applied(
                 ops + ContentProviderOperation.newInsert(CalendarContract.Events.CONTENT_URI)
@@ -905,6 +913,72 @@ class CalendarRepository(
                     .build() + reminderInserts(reminders, ops.size),
             ),
         )
+    }
+
+    /** "This and following" with nothing kept behind the cut: the whole row is rewritten. */
+    private fun rewriteFromFirst(
+        details: EventDetails,
+        row: SeriesRow,
+        edit: EventEdit,
+        zone: ZoneId,
+    ): EventWrite {
+        val (refused, cancelled) = laterDates(details, row, row.dtStart)
+        val timingChanged = !timingUnchanged(details, edit)
+        // Judged from the opened occurrence, not from the copy moved to the series start below.
+        val moves = edit.rrule?.let { movesPattern(details, it, edit.start, edit.allDay, zone) }
+        wholeSeriesRefusal(refused, cancelled.isNotEmpty(), timingChanged, moves == true)
+            ?.let { return it }
+        return written(
+            updateWholeSeries(
+                // The series becomes the edited one starting at edit.start. Measuring the shift from
+                // a later opened occurrence would move it earlier than the user asked.
+                details.copy(instanceStart = details.seriesStart),
+                edit,
+                zone,
+                if (timingChanged) cancelled else emptyList(),
+            ),
+        )
+    }
+
+    /**
+     * The original starts from [cutMillis] on that are cancelled, by an exception row or the row's
+     * own EXDATE. The first value is instead why the split must be refused: a date changed on its
+     * own, or something that couldn't be read.
+     */
+    private fun laterDates(
+        details: EventDetails,
+        row: SeriesRow,
+        cutMillis: Long,
+    ): Pair<EventWrite?, List<Long>> {
+        val rejected = EventWrite.Rejected to emptyList<Long>()
+        val (selection, args) = exceptionsOf(details.eventId, row.syncId, row.calendarId)
+        val cursor = resolver.query(
+            CalendarContract.Events.CONTENT_URI,
+            arrayOf(
+                CalendarContract.Events.ORIGINAL_INSTANCE_TIME,
+                CalendarContract.Events.STATUS,
+            ),
+            "$selection AND ${CalendarContract.Events.ORIGINAL_INSTANCE_TIME} >= ? AND " +
+                "(${CalendarContract.Events.DELETED} = 0 OR " +
+                "${CalendarContract.Events.DELETED} IS NULL)",
+            (args + cutMillis.toString()).toTypedArray(),
+            null,
+        ) ?: return rejected
+        val cancelled = ArrayList<Long>()
+        cursor.use { c ->
+            while (c.moveToNext()) {
+                // A null status reads as 0, which is tentative, so it is checked first.
+                if (c.isNull(1) || c.getInt(1) != CalendarContract.Events.STATUS_CANCELED) {
+                    return EventWrite.EditedLater to emptyList()
+                }
+                cancelled += c.getLong(0)
+            }
+        }
+        row.exdate?.let { text ->
+            val excluded = parseExDates(text) ?: return rejected
+            cancelled += excluded.filter { it >= cutMillis }
+        }
+        return null to cancelled
     }
 
     /**
@@ -957,6 +1031,7 @@ class CalendarRepository(
         val timeZone: String?,
         val allDay: Boolean,
         val rdate: String?,
+        val exdate: String?,
         val availability: Int?,
         val accessLevel: Int?,
         val status: Int?,
@@ -981,6 +1056,7 @@ class CalendarRepository(
             CalendarContract.Events.AVAILABILITY,
             CalendarContract.Events.ACCESS_LEVEL,
             CalendarContract.Events.STATUS,
+            CalendarContract.Events.EXDATE,
         )
         return resolver.query(uri, projection, null, null, null)?.use { c ->
             if (!c.moveToFirst() || c.getInt(0) == 1) return@use null
@@ -999,6 +1075,7 @@ class CalendarRepository(
                 availability = intOrNull(10),
                 accessLevel = intOrNull(11),
                 status = intOrNull(12),
+                exdate = textOrNull(13),
             )
         }
     }
@@ -1110,12 +1187,11 @@ class CalendarRepository(
         if (!carriesSeriesCount(rrule, details.rrule)) return rrule
         val cut = cutMillis(from, zone, details.allDay)
         // A COUNT rule is finite by definition, so a wide window is enough to see all of it.
-        val found = originalStarts(
-            details,
-            row,
-            cut,
-            cutMillis(from.plusYears(50), zone, details.allDay),
-        )?.size ?: return null
+        val end = cutMillis(from.plusYears(50), zone, details.allDay)
+        val starts = originalStarts(details, row, cut, end) ?: return null
+        // A date in EXDATE has used up its share of COUNT without being an Instance or an exception.
+        val excluded = row.exdate?.let { parseExDates(it) ?: return null }.orEmpty()
+        val found = countedStarts(starts, excluded, cut, end)
         val kept = seriesInstances(details.eventId, row.dtStart, cut - 1)?.size ?: return null
         // RDATE dates are drawn but aren't part of COUNT.
         val total = if (row.rdate == null) splitRRuleCount(rrule)?.first?.toIntOrNull() else null

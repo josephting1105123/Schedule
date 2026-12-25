@@ -402,6 +402,26 @@ class EventEditorMoveTest {
     }
 
     @Test
+    fun `a split refused for a changed later date says why`() {
+        val after = editing().copy(saving = true).afterWrite(EventWrite.EditedLater, "Rejected")
+
+        assertFalse(after.finished)
+        assertFalse(after.saving)
+        assertNull(after.error)
+        assertEquals(R.string.editor_scope_edited_later, after.errorRes)
+    }
+
+    @Test
+    fun `a split refused for cancelled later dates says why`() {
+        val after = editing().copy(saving = true).afterWrite(EventWrite.CancelledLater, "Rejected")
+
+        assertFalse(after.finished)
+        assertFalse(after.saving)
+        assertNull(after.error)
+        assertEquals(R.string.editor_scope_cancelled_later, after.errorRes)
+    }
+
+    @Test
     fun `an unsynced series has no this event, except where a move decides`() {
         val unsynced = cutSeries().synced(changed = false, unsynced = true)
         val own = unsynced.copy(selectedCalendarId = 10L)

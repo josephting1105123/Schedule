@@ -184,7 +184,7 @@ internal fun wholeSeriesEdit(details: EventDetails, edit: EventEdit, device: Zon
     )
 }
 
-private fun wall(
+internal fun wall(
     local: LocalDateTime,
     details: EventDetails,
     allDay: Boolean,
